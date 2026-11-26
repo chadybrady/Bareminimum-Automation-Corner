@@ -17,7 +17,7 @@
 
 .MODES
   Snapshot      – Collect current state from all selected endpoints and export to JSON
-  SetBaseline   – Promote a snapshot run as the approved golden configuration
+  SetBaseline   – Approve a reviewed local or Blob snapshot as an immutable version
   CheckDrift    – Compare current state against a baseline and produce a drift report
   ListBaselines – List available baselines (local + Azure Blob if configured)
 
@@ -25,7 +25,7 @@
   The script auto-detects Azure Automation context ($PSPrivateMetadata.JobId) and:
     · Authenticates via Managed Identity (system-assigned by default)
     · Skips interactive prompts / menus
-    · Routes all output through Write-Output for the job stream
+    · Reports collection issues on the warning stream
 
   Required Automation Account modules:
     Microsoft.Graph.Authentication, Az.Accounts, Az.Storage
@@ -34,7 +34,7 @@
     Policy.Read.All, RoleManagement.Read.Directory, Application.Read.All,
     Directory.Read.All, DeviceManagementConfiguration.Read.All,
     DeviceManagementApps.Read.All, DeviceManagementServiceConfig.Read.All,
-    DeviceManagementManagedDevices.Read.All, DeviceManagementScripts.Read.All,
+    DeviceManagementScripts.Read.All,
     SharePointTenantSettings.Read.All, SecurityEvents.Read.All
 
   Teams tenant policies use the MicrosoftTeams module and delegated interactive or
@@ -45,8 +45,8 @@
   interactive or device-code authentication. They are not collected by an Automation
   Account or Graph client-secret authentication.
 
-  Required Azure RBAC on the Storage Account:
-    Storage Blob Data Contributor
+  Azure RBAC can be scoped to the run and approved baseline containers.
+  See the README for the separate collection, comparison and approval roles.
 
 .LOCAL USAGE
   Run interactively – opens a browser for user sign-in:
@@ -74,7 +74,7 @@
 [CmdletBinding()]
 param(
   # Operating mode. Omit for interactive menu.
-  [ValidateSet('Snapshot', 'SetBaseline', 'CheckDrift', 'ListBaselines')]
+  [ValidateSet('Snapshot', 'SetBaseline', 'CheckDrift', 'ListBaselines', 'ListEndpoints')]
   [string]$Mode,
 
   # Root folder for all run output and local baselines.
@@ -90,10 +90,20 @@ param(
   # ExchangeClientAccess, ExchangeDefenderForOffice
   [string[]]$Endpoints,
 
+  # Comma-separated endpoint keys for hosts with string-only runbook parameters.
+  [string]$EndpointList,
+
   # Baseline name for SetBaseline (save) or CheckDrift (load).
   [string]$BaselineName,
 
-  # Baseline description saved in baseline-meta.json (SetBaseline mode).
+  # Immutable version. Required for unattended CheckDrift.
+  [string]$BaselineVersion,
+
+  # Reviewed local snapshot folder or the ID under runs/ in Blob (SetBaseline).
+  [string]$SnapshotPath,
+  [string]$SnapshotRunId,
+
+  # Baseline description (SetBaseline mode).
   [string]$BaselineDescription = '',
 
   # Upload the current run / baseline to Azure Blob Storage.
@@ -104,6 +114,9 @@ param(
 
   # Blob container name (default: drift-management).
   [string]$ContainerName = 'drift-management',
+
+  # Optional separate private container for approved baseline versions.
+  [string]$BaselineContainerName,
 
   # Suppress all interactive prompts; fail on missing required params.
   [switch]$Unattended,
@@ -150,7 +163,7 @@ $ErrorActionPreference = 'Stop'
 
 # ─── Constants ───────────────────────────────────────────────────────────────
 
-$script:ToolVersion = '1.7'
+$script:ToolVersion = '1.9'
 $script:ToolName    = 'Azure Config Drift'
 
 $script:AllEndpoints = @(
@@ -195,25 +208,31 @@ $script:EndpointLabels = @{
   ExchangeDefenderForOffice    = 'Defender for Office 365 – Policies'
 }
 
-$script:RequiredScopes = @(
-  'Policy.Read.All',
-  'RoleManagement.Read.Directory',
-  'Application.Read.All',
-  'Directory.Read.All',
-  'DeviceManagementConfiguration.Read.All',
-  'DeviceManagementApps.Read.All',
-  'DeviceManagementServiceConfig.Read.All',
-  'DeviceManagementManagedDevices.Read.All',
-  'DeviceManagementScripts.Read.All',
-  'SharePointTenantSettings.Read.All',
-  'SecurityEvents.Read.All'
-)
+$script:EndpointScopes = @{
+  EntraCA = @('Policy.Read.All')
+  EntraDirectoryRoles = @('RoleManagement.Read.Directory')
+  EntraEnterpriseApps = @('Application.Read.All', 'Directory.Read.All')
+  EntraAuthMethods = @('Policy.Read.All')
+  IntuneDeviceConfig = @('DeviceManagementConfiguration.Read.All')
+  IntuneCompliance = @('DeviceManagementConfiguration.Read.All')
+  IntuneAppProtection = @('DeviceManagementApps.Read.All')
+  IntuneScripts = @('DeviceManagementScripts.Read.All')
+  IntuneEnrollment = @('DeviceManagementServiceConfig.Read.All')
+  IntuneAppAssignments = @('DeviceManagementApps.Read.All')
+  IntuneSecurityBaselines = @('DeviceManagementConfiguration.Read.All')
+  IntuneFeatureUpdateProfiles = @('DeviceManagementConfiguration.Read.All')
+  IntuneQualityUpdateProfiles = @('DeviceManagementConfiguration.Read.All')
+  SharePointOneDriveTenantSettings = @('SharePointTenantSettings.Read.All')
+  M365GroupGovernance = @('Directory.Read.All')
+  DefenderSecurityPosture = @('SecurityEvents.Read.All')
+}
 
 $script:TeamsConnected = $false
 $script:ExchangeConnected = $false
 $script:ExchangeConnectionId = $null
 $script:GraphConnected = $false
-$script:GraphTenantId = $null
+$script:SnapshotTenantId = $null
+$script:ExpectedTenantId = $TenantId
 $script:LastSnapshotEndpointStatus = @{}
 
 # Detect Azure Automation Runbook context
@@ -223,14 +242,24 @@ try {
 } catch {}
 
 # In runbook context, unattended is always true
-if ($script:IsRunbook) { $Unattended = $true }
+if ($script:IsRunbook) {
+  $Unattended = $true
+  if (-not $PSBoundParameters.ContainsKey('OutputPath')) {
+    $OutputPath = Join-Path ([IO.Path]::GetTempPath()) 'AzureConfigDrift'
+  }
+}
 
 # ─── UI / Output Helpers ─────────────────────────────────────────────────────
 
 function Write-Out {
   param([string]$Message, [string]$Color = '')
   if ($script:IsRunbook) {
-    Write-Output $Message
+    # Keep human-readable messages off the success stream used by collectors.
+    if ($Color -in @('DarkYellow', 'Red')) {
+      Write-Warning $Message -WarningAction Continue
+    } else {
+      Write-Verbose $Message -Verbose
+    }
   } else {
     if ($Color) {
       Write-Host $Message -ForegroundColor $Color
@@ -269,18 +298,24 @@ function Ensure-Folder {
 
 function Write-JsonFile {
   param(
-    [Parameter(Mandatory)]$Object,
+    [Parameter(Mandatory)][AllowNull()]$Object,
     [Parameter(Mandatory)][string]$Path
   )
-  $Object | ConvertTo-Json -Depth 20 | Out-File -FilePath $Path -Encoding UTF8
+  ConvertTo-Json -InputObject $Object -Depth 100 -WarningAction Stop | Set-Content -LiteralPath $Path -Encoding UTF8
 }
 
-function Export-CsvUtf8 {
-  param(
-    [Parameter(Mandatory)]$Object,
-    [Parameter(Mandatory)][string]$Path
-  )
-  $Object | Export-Csv -NoTypeInformation -Encoding UTF8 -Path $Path
+function ConvertFrom-DriftJson {
+  param([Parameter(Mandatory)][string]$Json)
+
+  $params = @{ AsHashtable = $true }
+  if ($PSVersionTable.PSVersion -ge [version]'7.5') { $params.DateKind = 'String' }
+  ConvertFrom-Json -InputObject $Json @params
+}
+
+function Read-DriftJson {
+  param([Parameter(Mandatory)][string]$Path)
+
+  ConvertFrom-DriftJson -Json (Get-Content -LiteralPath $Path -Raw)
 }
 
 # ─── Module Helper ───────────────────────────────────────────────────────────
@@ -425,8 +460,20 @@ function Get-GraphPaged {
       }
     }
 
-    $items = Get-GraphPropValue -Obj $resp -Name 'value'
-    if ($items) { foreach ($i in $items) { [void]$all.Add($i) } }
+    # Preserve an empty array as a valid response and reject missing or malformed pages.
+    $items = if ($resp -is [System.Collections.IDictionary]) {
+      ,$resp['value']
+    } elseif ($null -ne $resp) {
+      $valueProperty = $resp.PSObject.Properties['value']
+      if ($valueProperty) { ,$valueProperty.Value }
+    }
+    if ($items -isnot [System.Collections.IList]) {
+      throw 'Microsoft Graph returned an invalid collection response. Expected an array in value.'
+    }
+    foreach ($item in $items) {
+      if ($null -eq $item) { throw 'Microsoft Graph returned a null collection item.' }
+      [void]$all.Add($item)
+    }
 
     $nl = Get-GraphPropValue -Obj $resp -Name '@odata.nextLink'
     if (-not $nl) { $nl = Get-GraphPropValue -Obj $resp -Name 'odata.nextLink' }
@@ -438,6 +485,61 @@ function Get-GraphPaged {
 function Invoke-GraphSingle {
   param([Parameter(Mandatory)][string]$Uri)
   Invoke-MgGraphRequest -Method GET -Uri (Normalize-GraphUri $Uri)
+}
+
+function Get-RequiredScopesForEndpoints {
+  param([string[]]$SelectedEndpoints, [switch]$IncludeAudit)
+
+  $scopes = @(foreach ($endpoint in $SelectedEndpoints) { $script:EndpointScopes[$endpoint] })
+  if ($IncludeAudit) {
+    $scopes += 'AuditLog.Read.All'
+    if ($SelectedEndpoints -like 'Intune*') { $scopes += 'DeviceManagementConfiguration.Read.All' }
+  }
+  $scopes | Sort-Object -Unique
+}
+
+function Get-EndpointRequirements {
+  param([string[]]$SelectedEndpoints)
+
+  $unknown = @($SelectedEndpoints | Where-Object { $_ -notin $script:AllEndpoints })
+  if ($unknown.Count) { throw "Invalid endpoint name(s): $($unknown -join ', ')." }
+  foreach ($name in $script:AllEndpoints) {
+    if ($SelectedEndpoints -and $name -notin $SelectedEndpoints) { continue }
+    $delegatedOnly = $name -in $script:DelegatedOnlyEndpoints
+    [pscustomobject]@{
+      Endpoint = $name
+      SupportsManagedIdentity = -not $delegatedOnly
+      GraphPermissions = @(if (-not $delegatedOnly) { $script:EndpointScopes[$name] })
+    }
+  }
+}
+
+function ConvertFrom-EndpointList {
+  param([string]$List)
+
+  $names = @($List -split ',' | ForEach-Object { $_.Trim() })
+  if ('' -in $names) { throw '-EndpointList must contain comma-separated endpoint keys without empty entries.' }
+  $names
+}
+
+function Assert-TenantMatch {
+  param([string]$ActualTenantId, [string]$ExpectedTenantId, [string]$Source)
+
+  $parsed = [guid]::Empty
+  if (-not [guid]::TryParseExact($ActualTenantId, 'D', [ref]$parsed) -or $parsed -eq [guid]::Empty) {
+    throw "$Source did not supply a valid tenant ID."
+  }
+  if ($ExpectedTenantId -and $ActualTenantId -ne $ExpectedTenantId) {
+    throw "$Source tenant '$ActualTenantId' does not match expected tenant '$ExpectedTenantId'."
+  }
+}
+
+function Confirm-SnapshotTenant {
+  param([string]$ActualTenantId, [string]$Source)
+
+  $expected = $script:SnapshotTenantId ?? $script:ExpectedTenantId
+  Assert-TenantMatch -ActualTenantId $ActualTenantId -ExpectedTenantId $expected -Source $Source
+  $script:SnapshotTenantId = $ActualTenantId
 }
 
 function Connect-TeamsForSnapshot {
@@ -463,10 +565,12 @@ function Connect-TeamsForSnapshot {
 
   Write-Step 'Authenticating to Microsoft Teams PowerShell...'
   $teamsParams = @{ ErrorAction = 'Stop' }
-  if ($TenantId) { $teamsParams['TenantId'] = $TenantId }
+  $targetTenant = $script:SnapshotTenantId ?? $script:ExpectedTenantId
+  if ($targetTenant) { $teamsParams['TenantId'] = $targetTenant }
   if ($AuthMethod -eq 'DeviceCode') { $teamsParams['UseDeviceAuthentication'] = $true }
-  Connect-MicrosoftTeams @teamsParams | Out-Null
+  $teamsContext = Connect-MicrosoftTeams @teamsParams
   $script:TeamsConnected = $true
+  Confirm-SnapshotTenant -ActualTenantId (Get-GraphPropValue -Obj $teamsContext -Name 'TenantId') -Source 'Teams'
   Write-Ok 'Connected to Microsoft Teams PowerShell.'
 }
 
@@ -536,16 +640,16 @@ function Connect-ExchangeForSnapshot {
   }
 
   $script:ExchangeConnectionId = [string]$newConnections[0].ConnectionId
-  if ($script:GraphConnected -and (
-    -not $script:GraphTenantId -or [string]$newConnections[0].TenantID -ne $script:GraphTenantId
-  )) {
+  try {
+    Confirm-SnapshotTenant -ActualTenantId ([string]$newConnections[0].TenantID) -Source 'Exchange Online'
+  } catch {
     try {
       Disconnect-ExchangeOnline -ConnectionId $script:ExchangeConnectionId -Confirm:$false | Out-Null
     } catch {
-      Write-Warn "Could not disconnect the Exchange Online tenant-mismatch session: $_"
+      Write-Warn "Could not disconnect the Exchange Online session: $_"
     }
     $script:ExchangeConnectionId = $null
-    throw "Exchange Online connected to tenant '$($newConnections[0].TenantID)', but Microsoft Graph is connected to tenant '$($script:GraphTenantId ?? 'unknown')'. Sign in to the same tenant and try again."
+    throw
   }
 
   $script:ExchangeConnected = $true
@@ -774,6 +878,13 @@ function Get-ExchangeEndpointSnapshot {
   return $records
 }
 
+function Add-CollectionIssue {
+  param([Parameter(Mandatory)][string]$Message)
+
+  $script:CollectionIssues.Add($Message)
+  Write-Warn $Message
+}
+
 function Get-IntuneAssignments {
   param(
     [Parameter(Mandatory)][string]$Uri,
@@ -783,7 +894,7 @@ function Get-IntuneAssignments {
   try {
     return @(Get-GraphPaged -Uri $Uri)
   } catch {
-    Write-Warn "  Assignments for '$ResourceName': $_"
+    Add-CollectionIssue "  Assignments for '$ResourceName': $_"
     return @()
   }
 }
@@ -817,10 +928,7 @@ function Get-EntraDirectoryRolesSnapshot {
   try {
     $pimEligible = Get-GraphPaged -Uri '/v1.0/roleManagement/directory/roleEligibilityScheduleInstances'
   } catch {
-    $sc = $null
-    try { $sc = $_.Exception.Response.StatusCode.value__ } catch {}
-    if ($sc -eq 400) { Write-Warn 'PIM eligible assignments skipped (Entra ID P2 license required).' }
-    else { Write-Warn "PIM collection failed: $_" }
+    Add-CollectionIssue "PIM eligible assignments: $_"
   }
 
   return [pscustomobject]@{
@@ -842,7 +950,7 @@ function Get-EntraEnterpriseAppsSnapshot {
     try {
       $assigned = Get-GraphPaged -Uri "/v1.0/servicePrincipals/$($sp.id)/appRoleAssignedTo"
       foreach ($a in $assigned) { [void]$appRoleAssignedTo.Add($a) }
-    } catch { Write-Warn "  appRoleAssignedTo failed for $($sp.displayName): $_" }
+    } catch { Add-CollectionIssue "  appRoleAssignedTo failed for $($sp.displayName): $_" }
   }
 
   $oauth2Grants = Get-GraphPaged -Uri '/v1.0/oauth2PermissionGrants'
@@ -859,12 +967,12 @@ function Get-EntraAuthMethodsSnapshot {
   Write-Info 'Collecting auth methods, named locations, and authorization policy...'
 
   $authMethodsPolicy = $null
-  try { $authMethodsPolicy = Invoke-GraphSingle '/v1.0/policies/authenticationMethodsPolicy' } catch { Write-Warn "Auth methods policy: $_" }
+  try { $authMethodsPolicy = Invoke-GraphSingle '/v1.0/policies/authenticationMethodsPolicy' } catch { Add-CollectionIssue "Auth methods policy: $_" }
 
   $namedLocations = Get-GraphPaged -Uri '/v1.0/identity/conditionalAccess/namedLocations'
 
   $authzPolicy = $null
-  try { $authzPolicy = Invoke-GraphSingle '/v1.0/policies/authorizationPolicy' } catch { Write-Warn "Authorization policy: $_" }
+  try { $authzPolicy = Invoke-GraphSingle '/v1.0/policies/authorizationPolicy' } catch { Add-CollectionIssue "Authorization policy: $_" }
 
   return [pscustomobject]@{
     id                    = 'EntraAuthMethods'
@@ -893,7 +1001,7 @@ function Get-IntuneDeviceConfigSnapshot {
         assignments          = Get-IntuneAssignments -Uri "/beta/deviceManagement/deviceConfigurations/$($cfg.id)/assignments" -ResourceName $cfg.displayName
       })
     }
-  } catch { Write-Warn "Legacy device configurations: $_" }
+  } catch { Add-CollectionIssue "Legacy device configurations: $_" }
 
   # ── Settings Catalog (/configurationPolicies) ─────────────────────────────
   try {
@@ -902,7 +1010,7 @@ function Get-IntuneDeviceConfigSnapshot {
       $settingInstances = @()
       try {
         $settingInstances = Get-GraphPaged -Uri "/beta/deviceManagement/configurationPolicies/$($policy.id)/settings"
-      } catch { Write-Warn "  Settings Catalog settings for '$($policy.name)': $_" }
+      } catch { Add-CollectionIssue "  Settings Catalog settings for '$($policy.name)': $_" }
 
       [void]$result.Add([pscustomobject]@{
         id                   = $policy.id
@@ -918,7 +1026,7 @@ function Get-IntuneDeviceConfigSnapshot {
         assignments          = Get-IntuneAssignments -Uri "/beta/deviceManagement/configurationPolicies/$($policy.id)/assignments" -ResourceName $policy.name
       })
     }
-  } catch { Write-Warn "Settings Catalog policies: $_" }
+  } catch { Add-CollectionIssue "Settings Catalog policies: $_" }
 
   return $result
 }
@@ -972,7 +1080,7 @@ function Get-IntuneScriptsSnapshot {
         assignments          = Get-IntuneAssignments -Uri "/beta/deviceManagement/deviceManagementScripts/$($s.id)/assignments" -ResourceName $s.displayName
       })
     }
-  } catch { Write-Warn "Device management scripts: $_" }
+  } catch { Add-CollectionIssue "Device management scripts: $_" }
 
   try {
     $healthScripts = Get-GraphPaged -Uri '/beta/deviceManagement/deviceHealthScripts'
@@ -987,7 +1095,7 @@ function Get-IntuneScriptsSnapshot {
         assignments          = Get-IntuneAssignments -Uri "/beta/deviceManagement/deviceHealthScripts/$($s.id)/assignments" -ResourceName $s.displayName
       })
     }
-  } catch { Write-Warn "Device health scripts: $_" }
+  } catch { Add-CollectionIssue "Device health scripts: $_" }
 
   return $scripts
 }
@@ -1016,13 +1124,13 @@ function Get-IntuneSecurityBaselinesSnapshot {
   $intents = @()
   try {
     $intents = Get-GraphPaged -Uri '/beta/deviceManagement/intents?$select=id,displayName,description,templateId,isAssigned,roleScopeTagIds,lastModifiedDateTime'
-  } catch { Write-Warn "Security baselines list: $_" }
+  } catch { Add-CollectionIssue "Security baselines list: $_" }
 
   foreach ($intent in $intents) {
     $settings = @()
     try {
       $settings = Get-GraphPaged -Uri "/beta/deviceManagement/intents/$($intent.id)/settings"
-    } catch { Write-Warn "  Settings for baseline '$($intent.displayName)': $_" }
+    } catch { Add-CollectionIssue "  Settings for baseline '$($intent.displayName)': $_" }
 
     [void]$result.Add([pscustomobject]@{
       id                   = $intent.id
@@ -1048,7 +1156,7 @@ function Get-IntuneAppAssignmentsSnapshot {
     $assignments = @()
     try {
       $assignments = Get-GraphPaged -Uri "/v1.0/deviceAppManagement/mobileApps/$($app.id)/assignments"
-    } catch { Write-Warn "  Assignments for app $($app.displayName): $_" }
+    } catch { Add-CollectionIssue "  Assignments for app $($app.displayName): $_" }
 
     [void]$result.Add([pscustomobject]@{
       id          = $app.id
@@ -1068,13 +1176,13 @@ function Get-IntuneFeatureUpdateProfilesSnapshot {
   $profiles = @()
   try {
     $profiles = Get-GraphPaged -Uri '/beta/deviceManagement/windowsFeatureUpdateProfiles'
-  } catch { Write-Warn "Feature update profiles: $_" }
+  } catch { Add-CollectionIssue "Feature update profiles: $_" }
 
   foreach ($profile in $profiles) {
     $assignments = @()
     try {
       $assignments = Get-GraphPaged -Uri "/beta/deviceManagement/windowsFeatureUpdateProfiles/$($profile.id)/assignments"
-    } catch { Write-Warn "  Assignments for feature update profile '$($profile.displayName)': $_" }
+    } catch { Add-CollectionIssue "  Assignments for feature update profile '$($profile.displayName)': $_" }
 
     [void]$result.Add([pscustomobject]@{
       id                         = $profile.id
@@ -1100,13 +1208,13 @@ function Get-IntuneQualityUpdateProfilesSnapshot {
   $profiles = @()
   try {
     $profiles = Get-GraphPaged -Uri '/beta/deviceManagement/windowsQualityUpdateProfiles'
-  } catch { Write-Warn "Quality update profiles: $_" }
+  } catch { Add-CollectionIssue "Quality update profiles: $_" }
 
   foreach ($profile in $profiles) {
     $assignments = @()
     try {
       $assignments = Get-GraphPaged -Uri "/beta/deviceManagement/windowsQualityUpdateProfiles/$($profile.id)/assignments"
-    } catch { Write-Warn "  Assignments for quality update profile '$($profile.displayName)': $_" }
+    } catch { Add-CollectionIssue "  Assignments for quality update profile '$($profile.displayName)': $_" }
 
     [void]$result.Add([pscustomobject]@{
       id                   = $profile.id
@@ -1207,7 +1315,7 @@ function Get-TeamsTenantPoliciesSnapshot {
       $policies[$command.Name] = @(& $command -ErrorAction Stop)
     } catch {
       if (Test-IsTeamsFeatureNotEnabled -ErrorRecord $_) {
-        Write-Warn "  Skipping $($command.Name): its Teams feature isn't enabled for this tenant."
+        Add-CollectionIssue "  Skipping $($command.Name): its Teams feature isn't enabled for this tenant."
         continue
       }
       throw "Teams tenant policy collection failed for $($command.Name): $($_.Exception.Message)"
@@ -1372,7 +1480,8 @@ function Invoke-IsolatedExchangeSnapshot {
     '-IsolatedExchangeProcess',
     '-IsolatedExchangeEndpointsJson', ($SelectedEndpoints | ConvertTo-Json -Compress)
   )
-  if ($TenantId) { $childArguments += @('-TenantId', $TenantId) }
+  $targetTenant = $script:SnapshotTenantId ?? $script:ExpectedTenantId
+  if ($targetTenant) { $childArguments += @('-TenantId', $targetTenant) }
 
   Write-Step 'Starting isolated Exchange Online collection process...'
   $childOutput = @(& pwsh @childArguments)
@@ -1388,11 +1497,11 @@ function Invoke-IsolatedExchangeSnapshot {
     throw 'The isolated Exchange Online collection process did not create a run folder.'
   }
 
-  $childSnapshotPath = Join-Path $childRun.FullName 'Snapshot.json'
-  if (-not (Test-Path $childSnapshotPath)) {
-    throw 'The isolated Exchange Online collection process did not create Snapshot.json.'
+  return @{
+    Snapshot = Read-DriftJson -Path (Join-Path $childRun.FullName 'Snapshot.json')
+    Status   = Read-DriftJson -Path (Join-Path $childRun.FullName 'CollectionStatus.json')
+    TenantId = (Read-DriftJson -Path (Join-Path $childRun.FullName 'SnapshotMeta.json')).tenantId
   }
-  return ,(Get-Content -Path $childSnapshotPath -Raw | ConvertFrom-Json -AsHashtable)
 }
 
 function Invoke-Snapshot {
@@ -1402,247 +1511,350 @@ function Invoke-Snapshot {
   )
 
   $combined = [ordered]@{}
-  $summary  = [System.Collections.Generic.List[pscustomobject]]::new()
   $script:LastSnapshotEndpointStatus = @{}
+  $isolatedExchange = $null
+  $isolationError = $null
 
   $exchangeEndpoints = @($SelectedEndpoints | Where-Object { $_ -in $script:ExchangeEndpoints })
   if ($exchangeEndpoints.Count -gt 0 -and -not $IsolatedExchangeProcess) {
     try {
-      $isolatedSnapshot = Invoke-IsolatedExchangeSnapshot -SelectedEndpoints $exchangeEndpoints -RunFolder $RunFolder
-      foreach ($ep in $exchangeEndpoints) {
-        if (-not $isolatedSnapshot.ContainsKey($ep)) {
-          throw "The isolated Exchange Online collection did not return endpoint '$ep'."
-        }
-        $data = $isolatedSnapshot[$ep]
-        if ($null -eq $data) { $data = @() }
-        $itemCount = if ($data -is [System.Collections.IList] -or $data -is [array]) { $data.Count } else { 1 }
-        Write-JsonFile -Object $data -Path (Join-Path $RunFolder "$ep.json")
-        $combined[$ep] = $data
-        $script:LastSnapshotEndpointStatus[$ep] = 'OK'
-        [void]$summary.Add([pscustomobject]@{
-          Endpoint  = $ep
-          Label     = $script:EndpointLabels[$ep]
-          ItemCount = $itemCount
-          Status    = 'OK'
-        })
-        Write-Ok "$($script:EndpointLabels[$ep]) – $itemCount item(s) collected in isolated process"
+      $isolatedExchange = Invoke-IsolatedExchangeSnapshot -SelectedEndpoints $exchangeEndpoints -RunFolder $RunFolder
+      if ($isolatedExchange.TenantId) {
+        Confirm-SnapshotTenant -ActualTenantId $isolatedExchange.TenantId -Source 'Isolated Exchange Online'
+      } elseif (@($exchangeEndpoints | Where-Object { $isolatedExchange.Status[$_] -eq 'OK' }).Count) {
+        throw 'The isolated Exchange collector reported success without a tenant ID.'
       }
     } catch {
-      foreach ($ep in $exchangeEndpoints) {
-        $status = "ERROR: $($_.Exception.Message)"
-        $combined[$ep] = @()
-        $script:LastSnapshotEndpointStatus[$ep] = $status
-        [void]$summary.Add([pscustomobject]@{
-          Endpoint  = $ep
-          Label     = $script:EndpointLabels[$ep]
-          ItemCount = 0
-          Status    = $status
-        })
-        Write-Fail "$($script:EndpointLabels[$ep]) – $($_.Exception.Message)"
-      }
+      $isolationError = $_
     }
   }
 
   foreach ($ep in $SelectedEndpoints) {
-    if ($ep -in $exchangeEndpoints -and -not $IsolatedExchangeProcess) { continue }
     $label = $script:EndpointLabels[$ep]
     Write-Step "Collecting $label..."
-    $status    = 'OK'
+    $status = 'OK'
+    $data = $null
     $itemCount = 0
-    $data      = $null
+    $script:CollectionIssues = [System.Collections.Generic.List[string]]::new()
 
     try {
-      $data = & $script:Collectors[$ep]
-      # PowerShell unrolls empty collections to $null in the pipeline; normalise to empty array
-      if ($null -eq $data) { $data = @() }
-      $itemCount = if ($data -is [System.Collections.IList]) { $data.Count } elseif ($data -is [array]) { $data.Count } elseif ($null -ne $data) { 1 } else { 0 }
-      $fileName  = "$ep.json"
-      Write-JsonFile -Object $data -Path (Join-Path $RunFolder $fileName)
-      $skippedComponents = @(
-        $data | Where-Object {
-          (Get-GraphPropValue -Obj $_ -Name 'collectionStatus') -eq 'Skipped'
+      if ($ep -in $exchangeEndpoints -and -not $IsolatedExchangeProcess) {
+        if ($isolationError) { throw $isolationError }
+        if (-not $isolatedExchange.Snapshot.Contains($ep) -or -not $isolatedExchange.Status[$ep]) {
+          throw "The isolated Exchange collection did not return data and status for '$ep'."
         }
-      )
-      if ($skippedComponents.Count -gt 0) {
-        $status = "INCOMPLETE: $($skippedComponents.Count) component(s) unavailable"
-        Write-Warn "$label – $itemCount item(s) collected, but $($skippedComponents.Count) component(s) were unavailable."
+        $data = $isolatedExchange.Snapshot[$ep]
+        $status = $isolatedExchange.Status[$ep]
       } else {
-        Write-Ok "$label – $itemCount item(s) collected"
+        $data = (& $script:Collectors[$ep]) ?? @()
+        $skipped = @($data | Where-Object {
+          (Get-GraphPropValue -Obj $_ -Name 'collectionStatus') -eq 'Skipped'
+        })
+        foreach ($component in $skipped) {
+          $script:CollectionIssues.Add("$($component.command): $($component.collectionReason)")
+        }
+        if ($script:CollectionIssues.Count -gt 0) {
+          $status = "INCOMPLETE: $($script:CollectionIssues -join '; ')"
+        }
       }
+
+      $itemCount = if ($null -eq $data) { 0 } else { @($data).Count }
+      Write-JsonFile -Object $data -Path (Join-Path $RunFolder "$ep.json")
     } catch {
-      $status = "ERROR: $_"
-      Write-Fail "$label – $($_.Exception.Message)"
+      $status = "ERROR: $($_.Exception.Message)"
+      $data = $null
     }
 
-    [void]$summary.Add([pscustomobject]@{
-      Endpoint  = $ep
-      Label     = $label
-      ItemCount = $itemCount
-      Status    = $status
-    })
-
-    $script:LastSnapshotEndpointStatus[$ep] = $status
     $combined[$ep] = $data
+    $script:LastSnapshotEndpointStatus[$ep] = $status
+    if ($status -eq 'OK') {
+      Write-Ok "$label – $itemCount item(s) collected"
+    } elseif ($status -like 'INCOMPLETE:*') {
+      Write-Warn "$label – $itemCount item(s) collected. $status"
+    } else {
+      Write-Fail "$label – $status"
+    }
   }
 
-  # Write combined snapshot
   Write-JsonFile -Object $combined -Path (Join-Path $RunFolder 'Snapshot.json')
-
-  # Print collection summary
-  Write-Out ''
-  Write-Out '  ── Snapshot Summary ────────────────────────────────────────────' -Color Cyan
-  foreach ($row in $summary) {
-    $statusIcon = if ($row.Status -eq 'OK') { '✓' } elseif ($row.Status -like 'INCOMPLETE:*') { '⚠' } else { '✗' }
-    $color      = if ($row.Status -eq 'OK') { 'Green' } elseif ($row.Status -like 'INCOMPLETE:*') { 'DarkYellow' } else { 'Red' }
-    Write-Out ("  {0,-2} {1,-40} {2,5} item(s)  [{3}]" -f $statusIcon, $row.Label, $row.ItemCount, $row.Status) -Color $color
+  Write-JsonFile -Object $script:LastSnapshotEndpointStatus -Path (Join-Path $RunFolder 'CollectionStatus.json')
+  $snapshotMeta = [ordered]@{
+    schemaVersion = 1
+    tenantId      = $script:SnapshotTenantId
+    toolVersion   = $script:ToolVersion
+    capturedAt    = [DateTimeOffset]::UtcNow.ToString('o')
+    runId         = (Split-Path $RunFolder -Leaf) -replace '^Run-', ''
+    endpoints     = @($SelectedEndpoints)
+    snapshotHash  = Get-DriftFileHash (Join-Path $RunFolder 'Snapshot.json')
+    statusHash    = Get-DriftFileHash (Join-Path $RunFolder 'CollectionStatus.json')
   }
-  Write-Out ''
-
+  Write-JsonFile -Object $snapshotMeta -Path (Join-Path $RunFolder 'SnapshotMeta.json')
   return $combined
 }
 
 # ─── Baseline Manager ────────────────────────────────────────────────────────
 
-function Save-Baseline {
-  param(
-    [Parameter(Mandatory)][string]$RunFolder,
-    [Parameter(Mandatory)][string]$BaselinesRoot,
-    [Parameter(Mandatory)][string]$Name,
-    [string]$Description = ''
-  )
+function Assert-SafeBaselineName {
+  param([string]$Name)
 
-  $dest = Join-Path $BaselinesRoot $Name
-  if (Test-Path $dest) {
-    Write-Warn "Baseline '$Name' already exists at $dest."
-    if (-not $Unattended) {
-      $overwrite = Read-Host "  Overwrite? [y/N]"
-      if ($overwrite.Trim().ToUpper() -ne 'Y') {
-        Write-Info 'Baseline save cancelled.'
-        return
-      }
-      Remove-Item -Recurse -Force $dest
-    } else {
-      Write-Warn "Overwriting existing baseline '$Name' (unattended mode)."
-      Remove-Item -Recurse -Force $dest
-    }
+  if ($Name -notmatch '\A[a-z0-9][a-z0-9_-]{0,79}\z' -or $Name -match '\A(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\z') {
+    throw 'Use 1–80 ASCII letters, digits, hyphens or underscores for a baseline name or version. Start with a letter or digit.'
   }
-
-  Ensure-Folder -Path $dest
-  Copy-Item -Path (Join-Path $RunFolder '*') -Destination $dest -Recurse
-
-  $meta = [pscustomobject]@{
-    name        = $Name
-    description = $Description
-    createdAt   = (Get-Date -Format 'o')
-    sourceRun   = (Split-Path $RunFolder -Leaf)
-    author      = $env:USERNAME ?? $env:USER ?? 'unknown'
-  }
-  Write-JsonFile -Object $meta -Path (Join-Path $dest 'baseline-meta.json')
-  Write-Ok "Baseline '$Name' saved to $dest"
 }
 
-function Get-AvailableBaselines {
+function Get-DriftTextHash {
+  param([Parameter(Mandatory)][string]$Text)
+
+  $stream = [IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($Text))
+  try { (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+  finally { $stream.Dispose() }
+}
+
+function Get-DriftFileHash {
+  param([Parameter(Mandatory)][string]$Path)
+
+  Get-DriftTextHash -Text (Get-Content -LiteralPath $Path -Raw)
+}
+
+function Assert-CompleteSnapshot {
+  param([System.Collections.IDictionary]$Metadata, [string]$SnapshotJson, [string]$StatusJson)
+
+  if ($Metadata['schemaVersion'] -ne 1) { throw 'Unsupported snapshot schema.' }
+  Assert-TenantMatch -ActualTenantId $Metadata['tenantId'] -Source 'Snapshot'
+  if ($Metadata['runId'] -notmatch '\A[0-9]{8}-[0-9]{6}-[a-f0-9]{8}\z') {
+    throw 'Invalid snapshot run ID.'
+  }
+  if ((Get-DriftTextHash $SnapshotJson) -ne $Metadata['snapshotHash'] -or
+      (Get-DriftTextHash $StatusJson) -ne $Metadata['statusHash']) {
+    throw 'Snapshot integrity check failed. The data or collection status differs from its manifest.'
+  }
+
+  $snapshot = ConvertFrom-DriftJson $SnapshotJson
+  $status = ConvertFrom-DriftJson $StatusJson
+  $selected = @($Metadata['endpoints'])
+  if ($snapshot -isnot [System.Collections.IDictionary] -or $status -isnot [System.Collections.IDictionary] -or
+      $selected.Count -eq 0 -or $snapshot.Count -ne $selected.Count -or $status.Count -ne $selected.Count) {
+    throw 'Snapshot data and collection status must cover the endpoints recorded in the manifest.'
+  }
+  $invalid = @($selected | Where-Object {
+    -not $snapshot.Contains($_) -or $null -eq $snapshot[$_] -or $status[$_] -ne 'OK' -or
+      @($snapshot[$_] | Where-Object { (Get-GraphPropValue -Obj $_ -Name 'collectionStatus') -eq 'Skipped' }).Count -gt 0
+  })
+  if ($invalid.Count) {
+    throw "Snapshot incomplete for: $($invalid -join ', '). See CollectionStatus.json."
+  }
+  return ,$snapshot
+}
+
+function Read-ApprovedBaseline {
+  param([string]$Path, [string]$Name, [string]$Version)
+
+  $record = Read-DriftJson $Path
+  if ($record['schemaVersion'] -ne 1 -or $record['name'] -cne $Name -or $record['version'] -cne $Version) {
+    throw "Invalid baseline record for '$Name/$Version'."
+  }
+  $snapshot = Assert-CompleteSnapshot -Metadata $record['source'] -SnapshotJson $record['snapshotJson'] -StatusJson $record['statusJson']
+  return @{ Record = $record; Snapshot = $snapshot }
+}
+
+function Assert-SameBaselineSource {
+  param([System.Collections.IDictionary]$Existing, [System.Collections.IDictionary]$Proposed)
+
+  foreach ($field in @('tenantId', 'runId', 'snapshotHash', 'statusHash')) {
+    if ($Existing['source'][$field] -ne $Proposed['source'][$field]) {
+      throw "Baseline '$($Proposed['name'])/$($Proposed['version'])' already exists with different data. Choose a new version."
+    }
+  }
+}
+
+function Receive-DriftBlobFile {
+  param([string]$Blob, [string]$Destination, $StorageCtx, [string]$SaContainerName)
+
+  Get-AzStorageBlobContent -Container $SaContainerName -Blob $Blob -Destination $Destination `
+    -Context $StorageCtx -Force -ErrorAction Stop | Out-Null
+}
+
+function Publish-BaselineBlob {
+  param([string]$Path, [System.Collections.IDictionary]$Record, $StorageCtx, [string]$SaContainerName)
+
+  $name = $Record['name']
+  $version = $Record['version']
+  $blobName = "baselines/$name/versions/$version.json"
+  $container = Get-AzStorageContainer -Name $SaContainerName -Context $StorageCtx -ErrorAction Stop
+  $blob = $container.BlobContainerClient.GetBlobClient($blobName)
+  try {
+    # One conditional block-blob upload publishes the entire version.
+    $null = $blob.Upload($Path, $false, [Threading.CancellationToken]::None)
+    return $Record
+  } catch {
+    $cause = $_.Exception
+    while ($cause.InnerException) {
+      if ($cause -is [Azure.RequestFailedException]) { break }
+      $cause = $cause.InnerException
+    }
+    if ($cause -isnot [Azure.RequestFailedException] -or $cause.Status -notin @(409, 412)) { throw }
+
+    $existingPath = "$Path.existing"
+    try {
+      Receive-DriftBlobFile -Blob $blobName -Destination $existingPath -StorageCtx $StorageCtx -SaContainerName $SaContainerName
+      $existing = (Read-ApprovedBaseline -Path $existingPath -Name $name -Version $version).Record
+      Assert-SameBaselineSource -Existing $existing -Proposed $Record
+      return $existing
+    } finally {
+      Remove-Item -LiteralPath $existingPath -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
+function Save-Baseline {
   param(
+    [Parameter(Mandatory)][string]$SnapshotFolder,
     [Parameter(Mandatory)][string]$BaselinesRoot,
-    [string]$StorageCtx,
+    [Parameter(Mandatory)][string]$Name,
+    [string]$Version,
+    [string]$Description = '',
+    [string]$ExpectedTenantId,
+    $StorageCtx,
     [string]$SaContainerName
   )
 
-  $baselines = [System.Collections.Generic.List[pscustomobject]]::new()
+  Assert-SafeBaselineName $Name
+  $name = $Name.ToLowerInvariant()
+  $metaPath = Join-Path $SnapshotFolder 'SnapshotMeta.json'
+  if (-not (Test-Path -LiteralPath $metaPath -PathType Leaf)) {
+    throw 'SnapshotMeta.json is missing. Capture and review a new snapshot before promoting it.'
+  }
+  $metadata = Read-DriftJson $metaPath
+  $snapshotJson = Get-Content -LiteralPath (Join-Path $SnapshotFolder 'Snapshot.json') -Raw
+  $statusJson = Get-Content -LiteralPath (Join-Path $SnapshotFolder 'CollectionStatus.json') -Raw
+  $null = Assert-CompleteSnapshot -Metadata $metadata -SnapshotJson $snapshotJson -StatusJson $statusJson
+  Assert-TenantMatch -ActualTenantId $metadata['tenantId'] -ExpectedTenantId $ExpectedTenantId -Source 'Reviewed snapshot'
 
-  # Local
-  if (Test-Path $BaselinesRoot) {
-    Get-ChildItem -Path $BaselinesRoot -Directory | ForEach-Object {
-      $metaPath = Join-Path $_.FullName 'baseline-meta.json'
-      $meta     = if (Test-Path $metaPath) { Get-Content $metaPath -Raw | ConvertFrom-Json } else { $null }
-      [void]$baselines.Add([pscustomobject]@{
-        Name        = $_.Name
-        Source      = 'Local'
-        CreatedAt   = ($null -ne $meta) ? $meta.createdAt   : $null
-        Description = ($null -ne $meta) ? $meta.description : $null
-        Path        = $_.FullName
-      })
+  if (-not $Version) { $Version = "v-$($metadata['runId'])" }
+  Assert-SafeBaselineName $Version
+  $version = $Version.ToLowerInvariant()
+  $destFolder = Join-Path $BaselinesRoot $name 'versions'
+  Ensure-Folder $destFolder
+  $destination = Join-Path $destFolder "$version.json"
+  $record = [ordered]@{
+    schemaVersion = 1
+    name          = $name
+    version       = $version
+    description   = $Description
+    approvedAt    = [DateTimeOffset]::UtcNow.ToString('o')
+    approvedBy    = $env:USERNAME ?? $env:USER ?? 'unknown'
+    approvalJobId = if ($script:IsRunbook) { [string]$PSPrivateMetadata.JobId.Guid }
+    source        = $metadata
+    snapshotJson  = $snapshotJson
+    statusJson    = $statusJson
+  }
+  if (Test-Path -LiteralPath $destination -PathType Leaf) {
+    $existing = (Read-ApprovedBaseline -Path $destination -Name $name -Version $version).Record
+    Assert-SameBaselineSource -Existing $existing -Proposed $record
+    $record = $existing
+    if (-not $StorageCtx) {
+      Write-Ok "Baseline '$name/$version' already approved."
+      if ($script:IsRunbook) { Write-Output "Approved baseline: $name/$version" }
+      return
     }
   }
 
-  # Blob
-  if ($StorageCtx) {
+  $stagingPath = Join-Path $destFolder ".$([guid]::NewGuid().ToString('N')).tmp"
+  try {
+    Write-JsonFile -Object $record -Path $stagingPath
+    if ($StorageCtx) {
+      $record = Publish-BaselineBlob -Path $stagingPath -Record $record -StorageCtx $StorageCtx -SaContainerName $SaContainerName
+      Write-JsonFile -Object $record -Path $stagingPath
+    }
     try {
-      $blobs = Get-AzStorageBlob -Container $SaContainerName -Context $StorageCtx -Prefix 'baselines/' -ErrorAction SilentlyContinue
-      $blobNames = $blobs | ForEach-Object { ($_.Name -split '/')[1] } | Select-Object -Unique
-      foreach ($n in $blobNames) {
-        if (-not ($baselines | Where-Object { $_.Name -eq $n -and $_.Source -eq 'Local' })) {
-          [void]$baselines.Add([pscustomobject]@{
-            Name        = $n
-            Source      = 'Blob'
-            CreatedAt   = $null
-            Description = $null
-            Path        = "blob:$SaContainerName/baselines/$n"
-          })
-        }
-      }
-    } catch { Write-Warn "Could not enumerate blob baselines: $_" }
+      [IO.File]::Move($stagingPath, $destination)
+    } catch [IO.IOException] {
+      if (-not (Test-Path -LiteralPath $destination -PathType Leaf)) { throw }
+      $existing = (Read-ApprovedBaseline -Path $destination -Name $name -Version $version).Record
+      Assert-SameBaselineSource -Existing $existing -Proposed $record
+    }
+    Write-Ok "Baseline '$name/$version' approved."
+    if ($script:IsRunbook) { Write-Output "Approved baseline: $name/$version" }
+  } finally {
+    Remove-Item -LiteralPath $stagingPath -Force -ErrorAction SilentlyContinue
   }
-
-  return , $baselines
 }
 
-function Import-BaselineFromBlob {
-  param(
-    [Parameter(Mandatory)][string]$Name,
-    [Parameter(Mandatory)][string]$BaselinesRoot,
-    [Parameter(Mandatory)]$StorageCtx,
-    [Parameter(Mandatory)][string]$SaContainerName
-  )
+function Get-AvailableBaselines {
+  param([string]$BaselinesRoot, $StorageCtx, [string]$SaContainerName, [switch]$BlobOnly)
 
-  $dest = Join-Path $BaselinesRoot $Name
-  Ensure-Folder -Path $dest
-
-  Write-Step "Downloading baseline '$Name' from blob..."
-  $blobs = Get-AzStorageBlob -Container $SaContainerName -Context $StorageCtx -Prefix "baselines/$Name/"
-  foreach ($blob in $blobs) {
-    $localFile = Join-Path $dest ($blob.Name -replace "^baselines/$Name/", '')
-    $blobDir   = Split-Path $localFile -Parent
-    Ensure-Folder -Path $blobDir
-    Get-AzStorageBlobContent -Container $SaContainerName -Blob $blob.Name -Destination $localFile -Context $StorageCtx -Force | Out-Null
+  $versions = @{}
+  $families = if (-not $BlobOnly) { Get-ChildItem -LiteralPath $BaselinesRoot -Directory }
+  foreach ($family in $families) {
+    $directory = Join-Path $family.FullName 'versions'
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) { continue }
+    foreach ($file in Get-ChildItem -LiteralPath $directory -File -Filter '*.json') {
+      $versions["$($family.Name)/$($file.BaseName)"] = [pscustomobject]@{
+        Name = $family.Name; Version = $file.BaseName; Source = 'Local'
+      }
+    }
   }
-  Write-Ok "Baseline '$Name' downloaded to $dest"
+  if ($StorageCtx) {
+    $blobs = Get-AzStorageBlob -Container $SaContainerName -Context $StorageCtx -Prefix 'baselines/' -ErrorAction Stop
+    foreach ($blob in $blobs) {
+      if ($blob.Name -cmatch '\Abaselines/([a-z0-9][a-z0-9_-]{0,79})/versions/([a-z0-9][a-z0-9_-]{0,79})\.json\z') {
+        $name, $version = $Matches[1], $Matches[2]
+        $key = "$name/$version"
+        $source = if ($versions.ContainsKey($key)) { 'Local + Blob' } else { 'Blob' }
+        $versions[$key] = [pscustomobject]@{ Name = $name; Version = $version; Source = $source }
+      }
+    }
+  }
+  $versions.Values | Sort-Object Name, Version
 }
 
 # ─── Audit Actor Lookup ──────────────────────────────────────────────────────
 
+function Update-AuditActor {
+  param([hashtable]$Lookup, [string]$ResourceId, [string]$Actor, $Time)
+
+  if (-not $ResourceId -or -not $Time) { return }
+  $timestamp = [DateTimeOffset]$Time
+  if (-not $Lookup.ContainsKey($ResourceId) -or $timestamp -gt $Lookup[$ResourceId].DateTime) {
+    $Lookup[$ResourceId] = @{ Actor = $Actor; DateTime = $timestamp }
+  }
+}
+
 function Get-AuditActorLookup {
+  param([switch]$IncludeIntune = $true)
+
   # Returns hashtable keyed by resource ID → @{ Actor = '...'; DateTime = '...' }
-  # Uses the most recent audit event per resource (results are newest-first).
+  # Compare timestamps across pages and across both audit sources.
   $lookup = @{}
   $since  = (Get-Date).AddDays(-30).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 
   # ── Intune audit events ──────────────────────────────────────────────────
-  try {
-    $events = Get-GraphPaged -Uri "/beta/deviceManagement/auditEvents?`$filter=activityDateTime ge $since&`$select=activityDateTime,actor,resources"
-    foreach ($evt in $events) {
-      $actor    = Get-GraphPropValue -Obj $evt -Name 'actor'
-      $actorUpn = ''
-      if ($actor) {
-        $actorUpn  = Get-GraphPropValue -Obj $actor -Name 'userPrincipalName'
-        if (-not $actorUpn) { $actorUpn = Get-GraphPropValue -Obj $actor -Name 'applicationDisplayName' }
-        if (-not $actorUpn) { $actorUpn = Get-GraphPropValue -Obj $actor -Name 'userId' }
-      }
-      $resources = Get-GraphPropValue -Obj $evt -Name 'resources'
-      if ($resources) {
-        foreach ($res in $resources) {
-          $rid = Get-GraphPropValue -Obj $res -Name 'resourceId'
-          if ($rid -and -not $lookup.ContainsKey($rid)) {
-            $lookup[$rid] = @{ Actor = ($actorUpn ?? ''); DateTime = [string](Get-GraphPropValue -Obj $evt -Name 'activityDateTime') }
+  if ($IncludeIntune) {
+    try {
+      $events = Get-GraphPaged -Uri "/beta/deviceManagement/auditEvents?`$filter=activityDateTime ge $since&`$select=activityDateTime,actor,resources"
+      foreach ($evt in $events) {
+        $actor    = Get-GraphPropValue -Obj $evt -Name 'actor'
+        $actorUpn = ''
+        if ($actor) {
+          $actorUpn  = Get-GraphPropValue -Obj $actor -Name 'userPrincipalName'
+          if (-not $actorUpn) { $actorUpn = Get-GraphPropValue -Obj $actor -Name 'applicationDisplayName' }
+          if (-not $actorUpn) { $actorUpn = Get-GraphPropValue -Obj $actor -Name 'userId' }
+        }
+        $resources = Get-GraphPropValue -Obj $evt -Name 'resources'
+        if ($resources) {
+          foreach ($res in $resources) {
+            $rid = Get-GraphPropValue -Obj $res -Name 'resourceId'
+            Update-AuditActor -Lookup $lookup -ResourceId $rid -Actor $actorUpn `
+              -Time (Get-GraphPropValue -Obj $evt -Name 'activityDateTime')
           }
         }
       }
-    }
-    Write-Info "  Indexed $($lookup.Count) resource(s) from Intune audit events."
-  } catch { Write-Warn "Intune audit events: $_" }
+      Write-Info "  Indexed $($lookup.Count) resource(s) from Intune audit events."
+    } catch { Write-Warn "Intune audit events: $_" }
+  }
 
   # ── Entra audit logs ─────────────────────────────────────────────────────
-  $entraCount = 0
+  $intuneCount = $lookup.Count
   try {
     $events = Get-GraphPaged -Uri "/v1.0/auditLogs/directoryAudits?`$filter=activityDateTime ge $since&`$select=activityDateTime,initiatedBy,targetResources"
     foreach ($evt in $events) {
@@ -1658,14 +1870,12 @@ function Get-AuditActorLookup {
       if ($targetResources) {
         foreach ($res in $targetResources) {
           $rid = Get-GraphPropValue -Obj $res -Name 'id'
-          if ($rid -and -not $lookup.ContainsKey($rid)) {
-            $lookup[$rid] = @{ Actor = ($actorUpn ?? ''); DateTime = [string](Get-GraphPropValue -Obj $evt -Name 'activityDateTime') }
-            $entraCount++
-          }
+          Update-AuditActor -Lookup $lookup -ResourceId $rid -Actor $actorUpn `
+            -Time (Get-GraphPropValue -Obj $evt -Name 'activityDateTime')
         }
       }
     }
-    Write-Info "  Indexed $entraCount more resource(s) from Entra audit logs."
+    Write-Info "  Indexed $($lookup.Count - $intuneCount) more resource(s) from Entra audit logs."
   } catch { Write-Warn "Entra audit logs: $_" }
 
   return $lookup
@@ -1699,30 +1909,115 @@ function New-DriftRow {
 }
 
 function Test-IsExchangeComparableSnapshotItem {
-  [CmdletBinding()]
-  param(
-    [Parameter(Mandatory)]$Item,
-    [string[]]$SkippedCommandIds = @()
-  )
+  param([Parameter(Mandatory)]$Item)
 
+  # Version 1.4 emitted a command-level record when its result was empty.
   $id = [string](Get-GraphPropValue -Obj $Item -Name 'id')
-  if ((Get-GraphPropValue -Obj $Item -Name 'collectionStatus') -eq 'Skipped') {
-    return $false
-  }
-  foreach ($skippedCommandId in $SkippedCommandIds) {
-    if ($id -eq $skippedCommandId -or $id.StartsWith("$skippedCommandId/")) {
-      return $false
-    }
-  }
-
-  # Version 1.4 emitted a command-level record only when its result was empty.
-  # Ignore that legacy placeholder so it does not appear as drift after v1.5.
   $status = Get-GraphPropValue -Obj $Item -Name 'collectionStatus'
   $settings = Get-GraphPropValue -Obj $Item -Name 'settings'
   $isEmpty = $null -eq $settings -or (
     $settings -is [System.Collections.ICollection] -and $settings.Count -eq 0
   )
   return -not ($status -eq 'Collected' -and $id -match '^Exchange[^/]+/[^/]+$' -and $isEmpty)
+}
+
+function ConvertTo-ComparableDriftValue {
+  param(
+    $Value,
+    [string[]]$UnorderedPaths = @(),
+    [string]$Path = '',
+    [switch]$IgnoreSettingsTimestamps
+  )
+
+  if ($Value -is [System.Collections.IDictionary]) {
+    $result = [System.Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+    [string[]]$keys = @($Value.Keys)
+    [array]::Sort($keys, [StringComparer]::Ordinal)
+    foreach ($key in $keys) {
+      if (($Path -eq '' -or ($Path -ceq 'settings' -and $IgnoreSettingsTimestamps)) -and
+          $key -cin @('createdDateTime', 'lastModifiedDateTime', 'modifiedDateTime')) { continue }
+      if ($Path -eq '' -and $key -ceq 'version') { continue }
+      $childPath = if ($Path) { "$Path.$key" } else { $key }
+      $result.Add($key, (ConvertTo-ComparableDriftValue -Value $Value[$key] -UnorderedPaths $UnorderedPaths `
+        -Path $childPath -IgnoreSettingsTimestamps:$IgnoreSettingsTimestamps))
+    }
+    return ,$result
+  }
+
+  if ($Value -is [System.Collections.IList]) {
+    $items = @(foreach ($item in $Value) {
+      ConvertTo-ComparableDriftValue -Value $item -UnorderedPaths $UnorderedPaths -Path "$Path[]"
+    })
+    if ($Path -cin $UnorderedPaths) {
+      # Compare sets by their canonical JSON. Preserve duplicates and value types.
+      [string[]]$itemKeys = @(foreach ($item in $items) {
+        ConvertTo-Json -InputObject $item -Depth 100 -Compress -WarningAction Stop
+      })
+      [array]::Sort([array]$itemKeys, [array]$items, [System.Collections.IComparer][StringComparer]::Ordinal)
+    }
+    return ,$items
+  }
+  return ,$Value
+}
+
+function Get-ChangedDriftProperties {
+  param($BaselineItem, $CurrentItem, [string]$Endpoint)
+
+  $unorderedPaths = @()
+  if ($Endpoint -eq 'EntraCA') {
+    # These CA properties express membership. Other sequences remain ordered.
+    $unorderedPaths = @(
+      'conditions.applications.includeApplications', 'conditions.applications.excludeApplications',
+      'conditions.applications.includeUserActions', 'conditions.applications.includeAuthenticationContextClassReferences',
+      'conditions.users.includeUsers', 'conditions.users.excludeUsers',
+      'conditions.users.includeGroups', 'conditions.users.excludeGroups',
+      'conditions.users.includeRoles', 'conditions.users.excludeRoles',
+      'conditions.locations.includeLocations', 'conditions.locations.excludeLocations',
+      'conditions.platforms.includePlatforms', 'conditions.platforms.excludePlatforms',
+      'conditions.clientAppTypes', 'conditions.signInRiskLevels', 'conditions.userRiskLevels',
+      'conditions.servicePrincipalRiskLevels', 'conditions.insiderRiskLevels',
+      'grantControls.builtInControls', 'grantControls.customAuthenticationFactors', 'grantControls.termsOfUse'
+    )
+  } elseif ($Endpoint -like 'Intune*') {
+    $unorderedPaths = @('assignments')
+  }
+
+  # Round-trip both inputs through the same JSON representation. Current items
+  # may be typed PowerShell objects while baseline items are deserialized maps.
+  $jsonParams = @{ AsHashtable = $true }
+  if ($PSVersionTable.PSVersion -ge [version]'7.5') { $jsonParams.DateKind = 'String' }
+  $baselineJson = ConvertTo-Json -InputObject $BaselineItem -Depth 100 -Compress -WarningAction Stop
+  $currentJson = ConvertTo-Json -InputObject $CurrentItem -Depth 100 -Compress -WarningAction Stop
+  if ($baselineJson -ceq $currentJson) { return }
+  $baselineMap = $baselineJson | ConvertFrom-Json @jsonParams
+  $currentMap = $currentJson | ConvertFrom-Json @jsonParams
+  $intuneSettings = $Endpoint -in @('IntuneDeviceConfig', 'IntuneCompliance', 'IntuneAppProtection', 'IntuneScripts', 'IntuneEnrollment')
+  $baselineValue = ConvertTo-ComparableDriftValue -Value $baselineMap -UnorderedPaths $unorderedPaths -IgnoreSettingsTimestamps:$intuneSettings
+  $currentValue = ConvertTo-ComparableDriftValue -Value $currentMap -UnorderedPaths $unorderedPaths -IgnoreSettingsTimestamps:$intuneSettings
+
+  $keys = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($key in $baselineValue.Keys) { [void]$keys.Add($key) }
+  foreach ($key in $currentValue.Keys) { [void]$keys.Add($key) }
+  foreach ($key in $keys) {
+    if (-not $baselineValue.Contains($key) -or -not $currentValue.Contains($key)) {
+      $key
+      continue
+    }
+    $before = ConvertTo-Json -InputObject $baselineValue[$key] -Depth 100 -Compress -WarningAction Stop
+    $after = ConvertTo-Json -InputObject $currentValue[$key] -Depth 100 -Compress -WarningAction Stop
+    if ($before -cne $after) { $key }
+  }
+}
+
+function Get-DriftLastModified {
+  param($Item)
+
+  foreach ($name in @('lastModifiedDateTime', 'modifiedDateTime')) {
+    $value = Get-GraphPropValue -Obj $Item -Name $name
+    if ($value -is [datetime] -or $value -is [datetimeoffset]) { return $value.ToString('o') }
+    if ($value) { return [string]$value }
+  }
+  return ''
 }
 
 function Compare-Snapshots {
@@ -1762,17 +2057,8 @@ function Compare-Snapshots {
       $currentItems = @($currentItems)
     }
     if ($ep -in $script:ExchangeEndpoints) {
-      $skippedCommandIds = @(
-        @($baseItems + $currentItems) |
-          Where-Object { (Get-GraphPropValue -Obj $_ -Name 'collectionStatus') -eq 'Skipped' } |
-          ForEach-Object { [string](Get-GraphPropValue -Obj $_ -Name 'id') }
-      )
-      $baseItems = @($baseItems | Where-Object {
-        Test-IsExchangeComparableSnapshotItem -Item $_ -SkippedCommandIds $skippedCommandIds
-      })
-      $currentItems = @($currentItems | Where-Object {
-        Test-IsExchangeComparableSnapshotItem -Item $_ -SkippedCommandIds $skippedCommandIds
-      })
+      $baseItems = @($baseItems | Where-Object { Test-IsExchangeComparableSnapshotItem -Item $_ })
+      $currentItems = @($currentItems | Where-Object { Test-IsExchangeComparableSnapshotItem -Item $_ })
     }
 
     # Build id-keyed dictionaries
@@ -1780,11 +2066,11 @@ function Compare-Snapshots {
     $currentDict = @{}
 
     foreach ($item in $baseItems) {
-      $itemId = $item.id ?? ($item | ConvertTo-Json -Depth 1 -Compress)
+      $itemId = (Get-GraphPropValue -Obj $item -Name 'id') ?? (ConvertTo-Json -InputObject $item -Depth 100 -Compress -WarningAction Stop)
       $baseDict[$itemId] = $item
     }
     foreach ($item in $currentItems) {
-      $itemId = $item.id ?? ($item | ConvertTo-Json -Depth 1 -Compress)
+      $itemId = (Get-GraphPropValue -Obj $item -Name 'id') ?? (ConvertTo-Json -InputObject $item -Depth 100 -Compress -WarningAction Stop)
       $currentDict[$itemId] = $item
     }
 
@@ -1792,12 +2078,12 @@ function Compare-Snapshots {
     foreach ($key in $currentDict.Keys) {
       if (-not $baseDict.ContainsKey($key)) {
         $item     = $currentDict[$key]
-        $lastMod  = [string](Get-GraphPropValue -Obj $item -Name 'lastModifiedDateTime')
+        $lastMod  = Get-DriftLastModified -Item $item
         $modBy    = if ($AuditLookup.ContainsKey($key)) { $AuditLookup[$key].Actor } else { '' }
         [void]$rows.Add((New-DriftRow -Endpoint $ep -ChangeType 'Added' -ResourceId $key `
-          -ResourceName ($item.displayName ?? $item.id ?? $key) `
+          -ResourceName ((Get-GraphPropValue -Obj $item -Name 'displayName') ?? $key) `
           -ChangedProperties '' -BaselineValue '' `
-          -CurrentValue ($item | ConvertTo-Json -Depth 5 -Compress | ForEach-Object { if ($_.Length -gt 500) { $_.Substring(0, 500) + '...' } else { $_ } }) `
+          -CurrentValue (ConvertTo-Json -InputObject $item -Depth 100 -Compress -WarningAction Stop | ForEach-Object { if ($_.Length -gt 500) { $_.Substring(0, 500) + '...' } else { $_ } }) `
           -LastModified $lastMod -ModifiedBy $modBy
         ))
       }
@@ -1807,61 +2093,35 @@ function Compare-Snapshots {
     foreach ($key in $baseDict.Keys) {
       if (-not $currentDict.ContainsKey($key)) {
         $item    = $baseDict[$key]
-        $lastMod = [string](Get-GraphPropValue -Obj $item -Name 'lastModifiedDateTime')
+        $lastMod = Get-DriftLastModified -Item $item
         $modBy   = if ($AuditLookup.ContainsKey($key)) { $AuditLookup[$key].Actor } else { '' }
         [void]$rows.Add((New-DriftRow -Endpoint $ep -ChangeType 'Removed' -ResourceId $key `
-          -ResourceName ($item.displayName ?? $item.id ?? $key) `
+          -ResourceName ((Get-GraphPropValue -Obj $item -Name 'displayName') ?? $key) `
           -ChangedProperties '' `
-          -BaselineValue ($item | ConvertTo-Json -Depth 5 -Compress | ForEach-Object { if ($_.Length -gt 500) { $_.Substring(0, 500) + '...' } else { $_ } }) `
+          -BaselineValue (ConvertTo-Json -InputObject $item -Depth 100 -Compress -WarningAction Stop | ForEach-Object { if ($_.Length -gt 500) { $_.Substring(0, 500) + '...' } else { $_ } }) `
           -CurrentValue '' -LastModified $lastMod -ModifiedBy $modBy
         ))
       }
     }
 
     # Modified
-    # Timestamp fields are metadata only – exclude from change detection
-    $metadataProps = @('lastModifiedDateTime', 'createdDateTime', 'modifiedDateTime', 'version')
-
     foreach ($key in $baseDict.Keys) {
-      if ($currentDict.ContainsKey($key)) {
-        $baseJson    = $baseDict[$key]    | ConvertTo-Json -Depth 20 -Compress
-        $currentJson = $currentDict[$key] | ConvertTo-Json -Depth 20 -Compress
+      if (-not $currentDict.ContainsKey($key)) { continue }
+      $item = $currentDict[$key]
+      $changedProps = @(Get-ChangedDriftProperties -BaselineItem $baseDict[$key] -CurrentItem $item -Endpoint $ep)
+      if ($changedProps.Count -eq 0) { continue }
 
-        if ($baseJson -ne $currentJson) {
-          # Determine which top-level properties changed
-          $baseObj    = $baseDict[$key]
-          $currentObj = $currentDict[$key]
-
-          $changedProps = @()
-          $allKeys = @()
-          $allKeys += if ($baseObj    -is [System.Collections.IDictionary]) { @($baseObj.Keys)                        } else { @($baseObj.PSObject.Properties.Name)    }
-          $allKeys += if ($currentObj -is [System.Collections.IDictionary]) { @($currentObj.Keys)                     } else { @($currentObj.PSObject.Properties.Name) }
-          $allKeys  = $allKeys | Select-Object -Unique
-
-          foreach ($prop in $allKeys) {
-            if ($prop -in $metadataProps) { continue }  # skip timestamp-only noise
-            $bv = if ($baseObj    -is [System.Collections.IDictionary]) { $baseObj[$prop]    } else { $baseObj.$prop    }
-            $cv = if ($currentObj -is [System.Collections.IDictionary]) { $currentObj[$prop] } else { $currentObj.$prop }
-            $bj = $bv | ConvertTo-Json -Depth 5 -Compress
-            $cj = $cv | ConvertTo-Json -Depth 5 -Compress
-            if ($bj -ne $cj) { $changedProps += $prop }
-          }
-
-          # Skip row if the only differences were metadata timestamps
-          if ($changedProps.Count -eq 0) { continue }
-
-          $item    = $currentDict[$key]
-          $lastMod = [string](Get-GraphPropValue -Obj $item -Name 'lastModifiedDateTime')
-          $modBy   = if ($AuditLookup.ContainsKey($key)) { $AuditLookup[$key].Actor } else { '' }
-          [void]$rows.Add((New-DriftRow -Endpoint $ep -ChangeType 'Modified' -ResourceId $key `
-            -ResourceName ($item.displayName ?? $item.id ?? $key) `
-            -ChangedProperties ($changedProps -join ', ') `
-            -BaselineValue ($baseJson | ForEach-Object { if ($_.Length -gt 500) { $_.Substring(0, 500) + '...' } else { $_ } }) `
-            -CurrentValue  ($currentJson | ForEach-Object { if ($_.Length -gt 500) { $_.Substring(0, 500) + '...' } else { $_ } }) `
-            -LastModified $lastMod -ModifiedBy $modBy
-          ))
-        }
-      }
+      $baseJson = ConvertTo-Json -InputObject $baseDict[$key] -Depth 100 -Compress -WarningAction Stop
+      $currentJson = ConvertTo-Json -InputObject $item -Depth 100 -Compress -WarningAction Stop
+      $lastMod = Get-DriftLastModified -Item $item
+      $modBy = if ($AuditLookup.ContainsKey($key)) { $AuditLookup[$key].Actor } else { '' }
+      [void]$rows.Add((New-DriftRow -Endpoint $ep -ChangeType 'Modified' -ResourceId $key `
+        -ResourceName ((Get-GraphPropValue -Obj $item -Name 'displayName') ?? $key) `
+        -ChangedProperties ($changedProps -join ', ') `
+        -BaselineValue ($baseJson | ForEach-Object { if ($_.Length -gt 500) { $_.Substring(0, 500) + '...' } else { $_ } }) `
+        -CurrentValue ($currentJson | ForEach-Object { if ($_.Length -gt 500) { $_.Substring(0, 500) + '...' } else { $_ } }) `
+        -LastModified $lastMod -ModifiedBy $modBy
+      ))
     }
   }
 
@@ -1873,128 +2133,118 @@ function Export-DriftReport {
     [System.Collections.Generic.List[pscustomobject]]$Rows,
     [Parameter(Mandatory)][string]$RunFolder,
     [Parameter(Mandatory)][string[]]$SelectedEndpoints,
+    [hashtable]$BaselineReference,
     [hashtable]$CurrentCollectionStatus = @{},
     [string[]]$MissingBaselineEndpoints = @()
   )
 
-  $failedEndpoints = @(
-    $CurrentCollectionStatus.GetEnumerator() |
-      Where-Object { $_.Value -ne 'OK' }
-  )
-  if ($failedEndpoints.Count -gt 0 -or $MissingBaselineEndpoints.Count -gt 0) {
-    $reportRows = [System.Collections.Generic.List[pscustomobject]]::new()
-    if ($Rows) {
-      foreach ($row in $Rows) { [void]$reportRows.Add($row) }
+  $reportRows = [System.Collections.Generic.List[pscustomobject]]::new()
+  if ($Rows) { $reportRows.AddRange($Rows) }
+  $driftCount = $reportRows.Count
+
+  foreach ($endpoint in $SelectedEndpoints) {
+    $label = $script:EndpointLabels[$endpoint]
+    $status = $CurrentCollectionStatus[$endpoint]
+    if ($status -and $status -ne 'OK') {
+      $type = if ($status -like 'INCOMPLETE:*') { 'CollectionIncomplete' } else { 'CollectionFailed' }
+      $reportRows.Add((New-DriftRow -Endpoint $endpoint -ChangeType $type -ResourceId "$endpoint/Collection" `
+        -ResourceName $label -ChangedProperties 'Collection incomplete or failed' -CurrentValue $status))
     }
-    foreach ($failure in $failedEndpoints) {
-      $changeType = if ($failure.Value -like 'INCOMPLETE:*') { 'CollectionIncomplete' } else { 'CollectionFailed' }
-      [void]$reportRows.Add((New-DriftRow -Endpoint $failure.Key -ChangeType $changeType `
-        -ResourceId "$($failure.Key)/Collection" `
-        -ResourceName $script:EndpointLabels[$failure.Key] `
-        -ChangedProperties 'Collection incomplete or failed' -BaselineValue '' -CurrentValue ([string]$failure.Value)
-      ))
+    if ($endpoint -in $MissingBaselineEndpoints) {
+      $reportRows.Add((New-DriftRow -Endpoint $endpoint -ChangeType 'BaselineMissing' -ResourceId "$endpoint/Baseline" `
+        -ResourceName $label -ChangedProperties 'Baseline endpoint missing' `
+        -CurrentValue 'Create a new baseline that includes this endpoint.'))
     }
-    foreach ($endpoint in $MissingBaselineEndpoints) {
-      [void]$reportRows.Add((New-DriftRow -Endpoint $endpoint -ChangeType 'BaselineMissing' `
-        -ResourceId "$endpoint/Baseline" `
-        -ResourceName $script:EndpointLabels[$endpoint] `
-        -ChangedProperties 'Baseline endpoint missing' -BaselineValue '' `
-        -CurrentValue 'Create a new baseline that includes this endpoint.'
-      ))
-    }
-    Write-JsonFile -Object $reportRows -Path (Join-Path $RunFolder 'DriftReport.json')
-    Export-CsvUtf8 -Object $reportRows -Path (Join-Path $RunFolder 'DriftReport.csv')
-    $inconclusiveReasons = @()
-    if ($failedEndpoints.Count -gt 0) { $inconclusiveReasons += "collection incomplete or failed for $($failedEndpoints.Key -join ', ')" }
-    if ($MissingBaselineEndpoints.Count -gt 0) { $inconclusiveReasons += "baseline missing $($MissingBaselineEndpoints -join ', ')" }
-    Write-Warn "Drift check is inconclusive: $($inconclusiveReasons -join '; '). See DriftReport.csv / DriftReport.json."
-    return
   }
 
-  if ($null -eq $Rows -or $Rows.Count -eq 0) {
+  $issueCount = $reportRows.Count - $driftCount
+  $status = if ($issueCount -gt 0) { 'Inconclusive' } elseif ($driftCount -gt 0) { 'DriftDetected' } else { 'NoDrift' }
+  $driftDetected = if ($driftCount -gt 0) { $true } elseif ($issueCount -gt 0) { $null } else { $false }
+  $report = [ordered]@{
+    schemaVersion = 1
+    generatedAt   = [DateTimeOffset]::UtcNow.ToString('o')
+    status        = $status
+    driftDetected = $driftDetected
+    driftCount    = $driftCount
+    issueCount    = $issueCount
+    baseline      = $BaselineReference
+    endpoints     = @($SelectedEndpoints)
+    rows          = $reportRows.ToArray()
+  }
+  Write-JsonFile -Object $report -Path (Join-Path $RunFolder 'DriftReport.json')
+
+  $csvPath = Join-Path $RunFolder 'DriftReport.csv'
+  if ($reportRows.Count -eq 0) {
+    (New-DriftRow | ConvertTo-Csv -NoTypeInformation | Select-Object -First 1) |
+      Set-Content -LiteralPath $csvPath -Encoding UTF8
+  } else {
+    $reportRows | Export-Csv -NoTypeInformation -Encoding UTF8 -LiteralPath $csvPath
+  }
+
+  if ($status -eq 'Inconclusive') {
+    Write-Warn "Drift check is inconclusive ($issueCount collection or baseline issue(s), $driftCount confirmed change(s)). See DriftReport.csv / DriftReport.json."
+  } elseif ($status -eq 'DriftDetected') {
+    Write-Warn "Detected $driftCount change(s). See DriftReport.csv / DriftReport.json."
+  } else {
     Write-Ok 'No drift detected – current state matches the baseline.'
-    Write-JsonFile -Object @{ driftDetected = $false; generatedAt = (Get-Date -Format 'o') } `
-      -Path (Join-Path $RunFolder 'DriftReport.json')
-    return
   }
+}
 
-  Write-JsonFile -Object $Rows -Path (Join-Path $RunFolder 'DriftReport.json')
-  Export-CsvUtf8 -Object $Rows -Path (Join-Path $RunFolder 'DriftReport.csv')
+function Format-DriftRunResult {
+  param(
+    [Parameter(Mandatory)][string]$RunId,
+    [Parameter(Mandatory)][System.Collections.IDictionary]$Report
+  )
 
-  # Per-endpoint summary
-  Write-Out ''
-  Write-Out '  ── Drift Summary ───────────────────────────────────────────────' -Color Cyan
-  foreach ($ep in $SelectedEndpoints) {
-    $epRows   = $Rows | Where-Object { $_.Endpoint -eq $ep }
-    if (-not $epRows) { continue }
-    $added    = @($epRows | Where-Object { $_.ChangeType -eq 'Added'    }).Count
-    $removed  = @($epRows | Where-Object { $_.ChangeType -eq 'Removed'  }).Count
-    $modified = @($epRows | Where-Object { $_.ChangeType -eq 'Modified' }).Count
-    $label    = $script:EndpointLabels[$ep]
-    Write-Out ("  ⚠ {0,-40}  +{1} Added  -{2} Removed  ~{3} Modified" -f $label, $added, $removed, $modified) -Color DarkYellow
-  }
-  Write-Out ''
-  Write-Warn "Total drift rows: $($Rows.Count) – see DriftReport.csv / DriftReport.json"
+  # Azure Monitor receives this summary through the runbook output stream.
+  [ordered]@{
+    event         = 'AzureConfigDriftResult'
+    schemaVersion = 1
+    runId         = $RunId
+    status        = $Report['status']
+    driftCount    = $Report['driftCount']
+    issueCount    = $Report['issueCount']
+  } | ConvertTo-Json -Compress
 }
 
 # ─── Azure Blob Storage ──────────────────────────────────────────────────────
 
 function Get-StorageContext {
-  param(
-    [Parameter(Mandatory)][string]$SaName,
-    [string]$SaContainerName
-  )
+  param([Parameter(Mandatory)][string]$SaName)
 
   if ($script:IsRunbook) {
-    # Managed Identity auth – Az.Accounts must be imported
-    Write-Info "Using Managed Identity to connect to storage account '$SaName'..."
-    $storageCtx = New-AzStorageContext -StorageAccountName $SaName -UseConnectedAccount
-    return $storageCtx
-  }
-
-  if ($AuthMethod -eq 'ClientCredentials') {
-    # ── Service principal (client secret) ─────────────────────────────────────
-    Write-Info "Connecting to storage account '$SaName' as service principal..."
-    $spCred = New-Object System.Management.Automation.PSCredential($ClientId, $ClientSecret)
-    Connect-AzAccount -ServicePrincipal -TenantId $TenantId -Credential $spCred | Out-Null
-    return New-AzStorageContext -StorageAccountName $SaName -UseConnectedAccount
-  }
-
-  # Interactive: offer SAS token or connection string
-  Write-Out ''
-  Write-Out '  Storage authentication options:' -Color Yellow
-  Write-Out '    1. SAS token'
-  Write-Out '    2. Account key'
-  Write-Out '    3. Use current Az session (Connect-AzAccount)'
-  $authChoice = Read-Host '  Choice [1/2/3]'
-
-  switch ($authChoice.Trim()) {
-    '1' {
-      $sasSecure = Read-Host '  SAS token (starts with ?sv=...)' -AsSecureString
-      $sas = [System.Net.NetworkCredential]::new('', $sasSecure).Password
-      return New-AzStorageContext -StorageAccountName $SaName -SasToken $sas
-    }
-    '2' {
-      $keySecure = Read-Host '  Storage account key' -AsSecureString
-      $key = [System.Net.NetworkCredential]::new('', $keySecure).Password
-      return New-AzStorageContext -StorageAccountName $SaName -StorageAccountKey $key
-    }
-    default {
-      # Sign in as the current user if no Az session exists yet
-      if (-not (Get-AzContext -ErrorAction SilentlyContinue)) {
-        if ($AuthMethod -eq 'DeviceCode') {
-          $azParams = @{ UseDeviceAuthentication = $true }
-          if ($TenantId) { $azParams['Tenant'] = $TenantId }
-          Connect-AzAccount @azParams | Out-Null
-        } else {
-          $azParams = @{}
-          if ($TenantId) { $azParams['Tenant'] = $TenantId }
-          Connect-AzAccount @azParams | Out-Null
+    Disable-AzContextAutosave -Scope Process -ErrorAction Stop | Out-Null
+    $azParams = @{ Identity = $true; Scope = 'Process'; SkipContextPopulation = $true; ErrorAction = 'Stop' }
+    if ($ManagedIdentityClientId) { $azParams['AccountId'] = $ManagedIdentityClientId }
+    Connect-AzAccount @azParams | Out-Null
+  } elseif ($AuthMethod -eq 'ClientCredentials') {
+    $credential = [pscredential]::new($ClientId, $ClientSecret)
+    Connect-AzAccount -ServicePrincipal -Tenant $TenantId -Credential $credential -Scope Process `
+      -SkipContextPopulation -ErrorAction Stop | Out-Null
+  } else {
+    if (-not $Unattended) {
+      Write-Out '  Storage authentication: 1. SAS token  2. Account key  3. Az session (default)' -Color Yellow
+      switch ((Read-Host '  Choice [1/2/3]').Trim()) {
+        '1' {
+          $secret = Read-Host '  SAS token' -AsSecureString
+          return New-AzStorageContext -StorageAccountName $SaName -SasToken ([pscredential]::new('sas', $secret).GetNetworkCredential().Password) -ErrorAction Stop
+        }
+        '2' {
+          $secret = Read-Host '  Storage account key' -AsSecureString
+          return New-AzStorageContext -StorageAccountName $SaName -StorageAccountKey ([pscredential]::new('key', $secret).GetNetworkCredential().Password) -ErrorAction Stop
         }
       }
-      return New-AzStorageContext -StorageAccountName $SaName -UseConnectedAccount
+    }
+    if (-not (Get-AzContext -ErrorAction SilentlyContinue)) {
+      if ($Unattended) { throw 'No Az session is available for unattended storage access.' }
+      $azParams = @{ Scope = 'Process'; ErrorAction = 'Stop' }
+      if ($AuthMethod -eq 'DeviceCode') { $azParams['UseDeviceAuthentication'] = $true }
+      if ($TenantId) { $azParams['Tenant'] = $TenantId }
+      Connect-AzAccount @azParams | Out-Null
     }
   }
+
+  New-AzStorageContext -StorageAccountName $SaName -UseConnectedAccount -ErrorAction Stop
 }
 
 function Upload-ToBlob {
@@ -2006,28 +2256,38 @@ function Upload-ToBlob {
   )
 
   Write-Step "Uploading to blob: $SaContainerName/$BlobPrefix"
-
-  # Ensure container exists
-  $container = Get-AzStorageContainer -Name $SaContainerName -Context $StorageCtx -ErrorAction SilentlyContinue
-  if (-not $container) {
-    New-AzStorageContainer -Name $SaContainerName -Context $StorageCtx -Permission Off | Out-Null
-    Write-Info "Created container '$SaContainerName'."
-  }
-
-  $files = Get-ChildItem -Path $LocalFolder -Recurse -File
+  $root = (Resolve-Path -LiteralPath $LocalFolder).Path
+  # Publish the snapshot manifest after its data and status files.
+  $files = @(Get-ChildItem -LiteralPath $root -Recurse -File | Sort-Object { $_.Name -eq 'SnapshotMeta.json' })
   foreach ($file in $files) {
-    $relativePath = $file.FullName.Substring($LocalFolder.Length).TrimStart([IO.Path]::DirectorySeparatorChar, '/')
-    $blobName     = "$BlobPrefix/$relativePath" -replace '\\', '/'
-    $params = @{
-      File      = $file.FullName
-      Container = $SaContainerName
-      Blob      = $blobName
-      Context   = $StorageCtx
-      Force     = $true
-    }
-    Set-AzStorageBlobContent @params | Out-Null
+    $relativePath = [IO.Path]::GetRelativePath($root, $file.FullName) -replace '\\', '/'
+    Set-AzStorageBlobContent -File $file.FullName -Container $SaContainerName -Blob "$BlobPrefix/$relativePath" `
+      -Context $StorageCtx -Force -ErrorAction Stop | Out-Null
   }
   Write-Ok "Uploaded $($files.Count) file(s) to blob prefix '$BlobPrefix'."
+}
+
+function Connect-DriftGraph {
+  param([string[]]$SelectedEndpoints, [switch]$IncludeAudit)
+
+  $params = @{ NoWelcome = $true; ContextScope = 'Process'; ErrorAction = 'Stop' }
+  if ($script:IsRunbook) {
+    $params.Identity = $true
+    if ($ManagedIdentityClientId) { $params.ClientId = $ManagedIdentityClientId }
+  } elseif ($AuthMethod -eq 'ClientCredentials') {
+    $params.TenantId = $TenantId
+    $params.ClientSecretCredential = [pscredential]::new($ClientId, $ClientSecret)
+  } else {
+    $params.Scopes = @(Get-RequiredScopesForEndpoints -SelectedEndpoints $SelectedEndpoints -IncludeAudit:$IncludeAudit)
+    if ($script:ExpectedTenantId) { $params.TenantId = $script:ExpectedTenantId }
+    if ($AuthMethod -eq 'DeviceCode') { $params.UseDeviceAuthentication = $true }
+  }
+
+  Connect-MgGraph @params | Out-Null
+  $script:GraphConnected = $true
+  $context = Get-MgContext
+  Confirm-SnapshotTenant -ActualTenantId $context.TenantId -Source 'Microsoft Graph'
+  Write-Ok "Connected to Microsoft Graph for tenant $($script:SnapshotTenantId)."
 }
 
 # ─── Interactive Menus ───────────────────────────────────────────────────────
@@ -2037,7 +2297,7 @@ function Select-Mode {
     Write-Out ''
     Write-Out '  What would you like to do?' -Color Yellow
     Write-Out '    1. Take snapshot & export'
-    Write-Out '    2. Set current state as baseline'
+    Write-Out '    2. Approve a reviewed snapshot as a baseline version'
     Write-Out '    3. Check drift against a baseline'
     Write-Out '    4. List available baselines'
     Write-Out '    5. Exit'
@@ -2107,6 +2367,16 @@ function Close-DriftConnections {
 
 # ─── Main Flow ───────────────────────────────────────────────────────────────
 
+if ($PSBoundParameters.ContainsKey('EndpointList')) {
+  if ($PSBoundParameters.ContainsKey('Endpoints')) { throw 'Use either -Endpoints or -EndpointList.' }
+  $Endpoints = @(ConvertFrom-EndpointList -List $EndpointList)
+}
+
+if ($Mode -eq 'ListEndpoints') {
+  Get-EndpointRequirements -SelectedEndpoints $Endpoints
+  return
+}
+
 Show-Banner
 
 # Resolve output paths
@@ -2114,7 +2384,7 @@ Ensure-Folder -Path $OutputPath
 $baselinesRoot = Join-Path $OutputPath 'Baselines'
 Ensure-Folder -Path $baselinesRoot
 
-$timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$timestamp = '{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), [guid]::NewGuid().ToString('N').Substring(0, 8)
 $runFolder  = Join-Path $OutputPath "Run-$timestamp"
 Ensure-Folder -Path $runFolder
 $runFolder = (Resolve-Path $runFolder).Path
@@ -2140,7 +2410,7 @@ if ($IsolatedExchangeEndpointsJson) {
 # Resolve mode
 if (-not $Mode) {
   if ($Unattended) {
-    throw '-Mode is required in unattended/runbook mode. Valid: Snapshot, SetBaseline, CheckDrift, ListBaselines'
+    throw '-Mode is required in unattended/runbook mode. Valid: Snapshot, SetBaseline, CheckDrift, ListBaselines, ListEndpoints'
   }
   $menuResult     = Select-Mode
   $Mode           = $menuResult.Mode
@@ -2151,233 +2421,194 @@ if ($Mode -eq 'Exit') {
   return
 }
 
-# Resolve endpoints
-if (-not $Endpoints -or $Endpoints.Count -eq 0) {
+if ($TenantId) { Assert-TenantMatch -ActualTenantId $TenantId -Source '-TenantId' }
+if ($BaselineName) { Assert-SafeBaselineName $BaselineName }
+if ($BaselineVersion) { Assert-SafeBaselineName $BaselineVersion }
+if ($SnapshotPath -and $SnapshotRunId) { throw 'Use either -SnapshotPath or -SnapshotRunId.' }
+if (($SnapshotPath -or $SnapshotRunId) -and $Mode -ne 'SetBaseline') {
+  throw 'Snapshot source parameters are only valid with SetBaseline.'
+}
+if ($SnapshotRunId -and $SnapshotRunId -notmatch '\A[0-9]{8}-[0-9]{6}-[a-f0-9]{8}\z') {
+  throw 'Invalid -SnapshotRunId. Use the ID under the runs/ prefix.'
+}
+if ($Mode -eq 'SetBaseline') {
+  if (-not $BaselineName -and -not $Unattended) { $BaselineName = Read-Host '  Baseline name' }
+  Assert-SafeBaselineName $BaselineName
+  if (-not $SnapshotRunId -and -not $SnapshotPath -and -not $Unattended) {
+    $SnapshotPath = Read-Host '  Path to the reviewed snapshot folder'
+  }
+  if (-not $SnapshotRunId -and -not $SnapshotPath) {
+    throw 'SetBaseline requires -SnapshotPath or -SnapshotRunId for the reviewed snapshot.'
+  }
+  if ($Endpoints) { throw 'The reviewed snapshot defines its endpoints. Omit -Endpoints with SetBaseline.' }
+}
+if ($Mode -eq 'CheckDrift' -and $Unattended -and (-not $BaselineName -or -not $BaselineVersion)) {
+  throw 'Unattended CheckDrift requires both -BaselineName and -BaselineVersion.'
+}
+if ($Mode -eq 'ListBaselines' -and $UploadToBlob) { throw 'ListBaselines does not upload files.' }
+if (($UploadToBlob -or $SnapshotRunId) -and -not $StorageAccountName) {
+  if ($Unattended) { throw '-StorageAccountName is required for the requested Blob operation.' }
+  $StorageAccountName = Read-Host '  Storage account name'
+  if (-not $StorageAccountName) { throw '-StorageAccountName is required for the requested Blob operation.' }
+}
+
+if (-not $BaselineContainerName) { $BaselineContainerName = $ContainerName }
+
+$usesBlob = $UploadToBlob -or $SnapshotRunId -or ($StorageAccountName -and $Mode -in @('ListBaselines', 'CheckDrift'))
+$usesAppCredentials = -not $script:IsRunbook -and $AuthMethod -eq 'ClientCredentials' -and (
+  $usesBlob -or $Mode -in @('Snapshot', 'CheckDrift')
+)
+if ($usesAppCredentials -and (-not $TenantId -or -not $ClientId -or -not $ClientSecret)) {
+  throw 'ClientCredentials requires -TenantId, -ClientId and -ClientSecret.'
+}
+
+$storageCtx = $null
+if ($usesBlob) {
+  Ensure-Module -Name 'Az.Accounts'
+  Ensure-Module -Name 'Az.Storage'
+  Write-Step "Connecting to storage account '$StorageAccountName'..."
+  $storageCtx = Get-StorageContext -SaName $StorageAccountName
+  if (-not $storageCtx) { throw "Could not create a storage context for '$StorageAccountName'." }
+}
+
+if ($Mode -eq 'ListBaselines') {
+  $available = @(Get-AvailableBaselines -BaselinesRoot $baselinesRoot -StorageCtx $storageCtx -SaContainerName $BaselineContainerName)
+  if ($available.Count -eq 0) { Write-Info 'No approved baseline versions found.' }
+  $available
+  return
+}
+
+if ($Mode -eq 'SetBaseline') {
+  if ($SnapshotRunId) {
+    $SnapshotPath = Join-Path $runFolder 'ReviewedSnapshot'
+    Ensure-Folder $SnapshotPath
+    foreach ($file in @('SnapshotMeta.json', 'Snapshot.json', 'CollectionStatus.json')) {
+      Receive-DriftBlobFile -Blob "runs/$SnapshotRunId/$file" -Destination (Join-Path $SnapshotPath $file) `
+        -StorageCtx $storageCtx -SaContainerName $ContainerName
+    }
+    if ((Read-DriftJson (Join-Path $SnapshotPath 'SnapshotMeta.json')).runId -cne $SnapshotRunId) {
+      throw 'The downloaded snapshot manifest does not match the requested run ID.'
+    }
+  }
+  $baselineStorage = if ($UploadToBlob) { $storageCtx }
+  Save-Baseline -SnapshotFolder $SnapshotPath -BaselinesRoot $baselinesRoot -Name $BaselineName `
+    -Version $BaselineVersion -Description $BaselineDescription -ExpectedTenantId $TenantId `
+    -StorageCtx $baselineStorage -SaContainerName $BaselineContainerName
+  return
+}
+
+$baselineSnapshot = $null
+if ($Mode -eq 'CheckDrift') {
+  if (-not $BaselineName -or -not $BaselineVersion) {
+    $available = @(Get-AvailableBaselines -BaselinesRoot $baselinesRoot -StorageCtx $storageCtx -SaContainerName $BaselineContainerName -BlobOnly:([bool]$storageCtx) |
+      Where-Object { (-not $BaselineName -or $_.Name -eq $BaselineName) -and (-not $BaselineVersion -or $_.Version -eq $BaselineVersion) })
+    if (-not $available.Count) { throw 'No approved baseline versions found. Capture and approve a new snapshot first.' }
+    for ($i = 0; $i -lt $available.Count; $i++) {
+      $candidate = $available[$i]
+      Write-Out "  $($i + 1). $($candidate.Name)/$($candidate.Version) [$($candidate.Source)]"
+    }
+    $choice = 0
+    if (-not [int]::TryParse((Read-Host '  Select baseline version'), [ref]$choice) -or $choice -lt 1 -or $choice -gt $available.Count) {
+      throw 'Invalid baseline selection.'
+    }
+    $BaselineName = $available[$choice - 1].Name
+    $BaselineVersion = $available[$choice - 1].Version
+  }
+  $BaselineName = $BaselineName.ToLowerInvariant()
+  $BaselineVersion = $BaselineVersion.ToLowerInvariant()
+  $baselinePath = Join-Path $baselinesRoot $BaselineName 'versions' "$BaselineVersion.json"
+  if ($storageCtx) {
+    $baselinePath = Join-Path $runFolder ".baseline-$BaselineVersion.json"
+    try {
+      Receive-DriftBlobFile -Blob "baselines/$BaselineName/versions/$BaselineVersion.json" -Destination $baselinePath `
+        -StorageCtx $storageCtx -SaContainerName $BaselineContainerName
+      $approved = Read-ApprovedBaseline -Path $baselinePath -Name $BaselineName -Version $BaselineVersion
+    } finally {
+      Remove-Item -LiteralPath $baselinePath -Force -ErrorAction SilentlyContinue
+    }
+  } else {
+    if (-not (Test-Path -LiteralPath $baselinePath -PathType Leaf)) {
+      throw "Approved baseline '$BaselineName/$BaselineVersion' not found. Capture and approve a new snapshot if using a legacy baseline."
+    }
+    $approved = Read-ApprovedBaseline -Path $baselinePath -Name $BaselineName -Version $BaselineVersion
+  }
+
+  $approvedTenant = $approved.Record.source.tenantId
+  Assert-TenantMatch -ActualTenantId $approvedTenant -ExpectedTenantId $TenantId -Source 'Approved baseline'
+  $script:ExpectedTenantId = $approvedTenant
+  $baselineSnapshot = $approved.Snapshot
+  if (-not $Endpoints) { $Endpoints = @($approved.Record.source.endpoints) }
+}
+
+if (-not $Endpoints) {
   if ($Unattended) {
     $Endpoints = @($script:AllEndpoints | Where-Object {
       -not (($script:IsRunbook -or $AuthMethod -eq 'ClientCredentials') -and $_ -in $script:DelegatedOnlyEndpoints)
     })
-    Write-Info "No -Endpoints specified – defaulting to all $($Endpoints.Count) endpoints."
   } else {
-    $Endpoints = Select-Endpoints
+    $Endpoints = @(Select-Endpoints)
   }
 }
-# Validate
-$invalid = $Endpoints | Where-Object { $_ -notin $script:AllEndpoints }
-if ($invalid) {
-  throw "Invalid endpoint name(s): $($invalid -join ', '). Valid: $($script:AllEndpoints -join ', ')"
+$invalid = @($Endpoints | Where-Object { $_ -notin $script:AllEndpoints })
+if ($invalid.Count) { throw "Invalid endpoint name(s): $($invalid -join ', ')." }
+$Endpoints = @($script:AllEndpoints | Where-Object { $_ -in $Endpoints })
+$delegatedOnly = @($Endpoints | Where-Object { $_ -in $script:DelegatedOnlyEndpoints })
+if ($delegatedOnly.Count -and ($script:IsRunbook -or $AuthMethod -eq 'ClientCredentials')) {
+  throw "Endpoint(s) $($delegatedOnly -join ', ') require delegated Interactive or DeviceCode authentication."
 }
-$delegatedOnlySelection = @($Endpoints | Where-Object { $_ -in $script:DelegatedOnlyEndpoints })
-if ($delegatedOnlySelection.Count -gt 0 -and ($script:IsRunbook -or $AuthMethod -eq 'ClientCredentials')) {
-  throw "Endpoint(s) $($delegatedOnlySelection -join ', ') require delegated Interactive or DeviceCode authentication. Remove these endpoints or change -AuthMethod."
-}
-$requiresGraphConnection = $IncludeAuditData -or @($Endpoints | Where-Object {
-  $_ -notin $script:ExchangeEndpoints -and $_ -ne 'TeamsTenantPolicies'
-}).Count -gt 0
 
-# ── Module loading ────────────────────────────────────────────────────────────
-
-if ($requiresGraphConnection) {
+$collectAudit = $Mode -eq 'CheckDrift' -and $IncludeAuditData
+$graphScopes = @(Get-RequiredScopesForEndpoints -SelectedEndpoints $Endpoints -IncludeAudit:$collectAudit)
+if ($graphScopes.Count) {
   Ensure-Module -Name 'Microsoft.Graph.Authentication'
+  Write-Step 'Authenticating to Microsoft Graph...'
+  Connect-DriftGraph -SelectedEndpoints $Endpoints -IncludeAudit:$collectAudit
 }
-if ($Endpoints -contains 'TeamsTenantPolicies') {
-  Ensure-Module -Name 'MicrosoftTeams'
-}
-if ($IsolatedExchangeProcess -and @($Endpoints | Where-Object { $_ -in $script:ExchangeEndpoints }).Count -gt 0) {
+if ($Endpoints -contains 'TeamsTenantPolicies') { Ensure-Module -Name 'MicrosoftTeams' }
+if ($IsolatedExchangeProcess -and @($Endpoints | Where-Object { $_ -in $script:ExchangeEndpoints }).Count) {
   Ensure-ExchangeOnlineManagementModule
 }
-
-$storageCtx = $null
-if ($UploadToBlob -or ($AuthMethod -eq 'ClientCredentials' -and $StorageAccountName) -or ($Mode -eq 'CheckDrift' -and -not (Test-Path (Join-Path $baselinesRoot ($BaselineName ?? 'x'))))) {
-  Ensure-Module -Name 'Az.Accounts'
-  Ensure-Module -Name 'Az.Storage'
-}
-
-# ── Authentication ────────────────────────────────────────────────────────────
-
-if ($requiresGraphConnection) {
-  Write-Step 'Authenticating to Microsoft Graph...'
-  try {
-    $effectiveScopes = if ($IncludeAuditData) { $script:RequiredScopes + 'AuditLog.Read.All' } else { $script:RequiredScopes }
-    if ($script:IsRunbook) {
-      # ── Managed Identity (Azure Automation Runbook) ─────────────────────────
-      $mgParams = @{ Identity = $true; NoWelcome = $true }
-      if ($ManagedIdentityClientId) { $mgParams['ClientId'] = $ManagedIdentityClientId }
-      if ($TenantId)                { $mgParams['TenantId'] = $TenantId }
-      Connect-MgGraph @mgParams
-    } elseif ($AuthMethod -eq 'ClientCredentials') {
-      # ── Enterprise Application – app-only, client secret ───────────────────
-      if (-not $TenantId)     { throw '-TenantId is required when -AuthMethod ClientCredentials is used.' }
-      if (-not $ClientId)     { throw '-ClientId is required when -AuthMethod ClientCredentials is used.' }
-      if (-not $ClientSecret) { throw '-ClientSecret is required when -AuthMethod ClientCredentials is used.' }
-      $appCred = New-Object System.Management.Automation.PSCredential($ClientId, $ClientSecret)
-      Connect-MgGraph -ClientId $ClientId -TenantId $TenantId -ClientSecretCredential $appCred -NoWelcome
-    } elseif ($AuthMethod -eq 'DeviceCode') {
-      # ── Device code – user auth, no browser required ────────────────────────
-      Write-Info 'Device code authentication: open https://aka.ms/devicelogin and enter the code shown below.'
-      $mgParams = @{ Scopes = $effectiveScopes; UseDeviceAuthentication = $true; NoWelcome = $true }
-      if ($TenantId) { $mgParams['TenantId'] = $TenantId }
-      Connect-MgGraph @mgParams
-    } else {
-      # ── Interactive browser – user auth (default for local runs) ────────────
-      $mgParams = @{ Scopes = $effectiveScopes; NoWelcome = $true }
-      if ($TenantId) { $mgParams['TenantId'] = $TenantId }
-      Connect-MgGraph @mgParams
-    }
-    $ctx = Get-MgContext
-    $script:GraphConnected = $true
-    $script:GraphTenantId = [string]$ctx.TenantId
-    Write-Ok "Connected to Microsoft Graph as: $($ctx.Account ?? 'Managed Identity') (tenant: $($ctx.TenantId))"
-  } catch {
-    throw "Graph authentication failed: $_"
-  }
-}
-
-# ── Storage authentication ────────────────────────────────────────────────────
-
-if ($UploadToBlob -or ($Mode -eq 'ListBaselines') -or ($Mode -eq 'CheckDrift')) {
-  if ($StorageAccountName) {
-    Write-Step "Connecting to storage account '$StorageAccountName'..."
-    try {
-      if ($script:IsRunbook) {
-        $storageCtx = New-AzStorageContext -StorageAccountName $StorageAccountName -UseConnectedAccount
-      } else {
-        $storageCtx = Get-StorageContext -SaName $StorageAccountName -SaContainerName $ContainerName
-      }
-      Write-Ok "Connected to storage account '$StorageAccountName'."
-    } catch {
-      Write-Warn "Storage connection failed: $_"
-      $storageCtx = $null
-    }
-  } else {
-    if ($UploadToBlob) {
-      if ($Unattended) {
-        throw '-StorageAccountName is required when -UploadToBlob is specified.'
-      }
-      $StorageAccountName = Read-Host '  Storage account name'
-      $storageCtx = Get-StorageContext -SaName $StorageAccountName -SaContainerName $ContainerName
-    }
-  }
-}
-
-# ────────────────────────────────────────────────────────────────────────────
-# Mode: ListBaselines
-# ────────────────────────────────────────────────────────────────────────────
-
-if ($Mode -eq 'ListBaselines') {
-  Write-Step 'Listing available baselines...'
-  $blobCtxArg  = if ($storageCtx) { $storageCtx } else { $null }
-  $blobSaArg   = if ($storageCtx) { $ContainerName } else { '' }
-  $baselines   = Get-AvailableBaselines -BaselinesRoot $baselinesRoot -StorageCtx $blobCtxArg -SaContainerName $blobSaArg
-
-  if ($baselines.Count -eq 0) {
-    Write-Info 'No baselines found.'
-  } else {
-    Write-Out ''
-    Write-Out ('  {0,-30} {1,-8} {2,-26} {3}' -f 'Name', 'Source', 'Created At', 'Description') -Color Cyan
-    Write-Out ('  {0,-30} {1,-8} {2,-26} {3}' -f '----', '------', '----------', '-----------') -Color DarkGray
-    foreach ($b in $baselines) {
-      Write-Out ('  {0,-30} {1,-8} {2,-26} {3}' -f $b.Name, $b.Source, ($b.CreatedAt ?? ''), ($b.Description ?? ''))
-    }
-  }
-  Write-Out ''
-
-  return
-}
-
-# ────────────────────────────────────────────────────────────────────────────
-# Mode: Snapshot / SetBaseline / CheckDrift  – all need a fresh snapshot
-# ────────────────────────────────────────────────────────────────────────────
 
 Write-Step "Taking snapshot of $($Endpoints.Count) endpoint(s)..."
 $currentSnapshot = Invoke-Snapshot -SelectedEndpoints $Endpoints -RunFolder $runFolder
 Write-Ok "Snapshot written to $runFolder"
 
-# ── SetBaseline ───────────────────────────────────────────────────────────────
-
-if ($Mode -eq 'SetBaseline') {
-  $failedEndpoints = @($script:LastSnapshotEndpointStatus.GetEnumerator() | Where-Object { $_.Value -ne 'OK' })
-  if ($failedEndpoints.Count -gt 0) {
-    throw "Cannot save a baseline because collection failed for: $($failedEndpoints.Key -join ', '). Resolve the errors and run SetBaseline again."
-  }
-  if (-not $BaselineName) {
-    if ($Unattended) { throw '-BaselineName is required for SetBaseline mode.' }
-    $BaselineName       = Read-Host '  Baseline name'
-    $BaselineDescription = Read-Host '  Description (optional)'
-  }
-  Save-Baseline -RunFolder $runFolder -BaselinesRoot $baselinesRoot `
-    -Name $BaselineName -Description $BaselineDescription
-
-  if ($UploadToBlob -and $storageCtx) {
-    $blobDest = Join-Path $baselinesRoot $BaselineName
-    Upload-ToBlob -LocalFolder $blobDest -BlobPrefix "baselines/$BaselineName" `
-      -StorageCtx $storageCtx -SaContainerName $ContainerName
-  }
-}
-
-# ── CheckDrift ────────────────────────────────────────────────────────────────
-
 if ($Mode -eq 'CheckDrift') {
-  if (-not $BaselineName) {
-    if ($Unattended) { throw '-BaselineName is required for CheckDrift mode.' }
-
-    # Show available baselines and prompt
-    $available = Get-AvailableBaselines -BaselinesRoot $baselinesRoot `
-      -StorageCtx $storageCtx -SaContainerName $ContainerName
-    if ($available.Count -eq 0) {
-      throw 'No baselines available. Run with -Mode SetBaseline first.'
-    }
-    Write-Out ''
-    Write-Out '  Available baselines:' -Color Yellow
-    $idx = 1
-    foreach ($b in $available) {
-      Write-Out ("    {0}. {1} [{2}]" -f $idx, $b.Name, $b.Source)
-      $idx++
-    }
-    $sel = Read-Host '  Select baseline number'
-    $BaselineName = $available[[int]$sel - 1].Name
-  }
-
-  # Resolve baseline path – download from blob if needed
-  $baselinePath = Join-Path $baselinesRoot $BaselineName
-  if (-not (Test-Path $baselinePath)) {
-    if ($storageCtx) {
-      Import-BaselineFromBlob -Name $BaselineName -BaselinesRoot $baselinesRoot `
-        -StorageCtx $storageCtx -SaContainerName $ContainerName
-    } else {
-      throw "Baseline '$BaselineName' not found locally and no storage context available."
-    }
-  }
-
-  # Load baseline snapshot
-  $baselineSnapshotPath = Join-Path $baselinePath 'Snapshot.json'
-  if (-not (Test-Path $baselineSnapshotPath)) {
-    throw "Baseline '$BaselineName' is missing Snapshot.json. It may be corrupt."
-  }
-  $baselineSnapshot = Get-Content $baselineSnapshotPath -Raw | ConvertFrom-Json -AsHashtable
-
-  Write-Step "Comparing current state against baseline '$BaselineName'..."
+  # Collector-level tenant checks prevent mismatched workloads from contributing data.
+  Write-Step "Comparing current state against baseline '$BaselineName/$BaselineVersion'..."
   $auditLookup = @{}
-  if ($IncludeAuditData) {
-    Write-Step 'Fetching audit data for change attribution...'
-    try { $auditLookup = Get-AuditActorLookup } catch { Write-Warn "Audit lookup failed – ModifiedBy will be empty: $_" }
+  if ($collectAudit) {
+    try { $auditLookup = Get-AuditActorLookup -IncludeIntune:([bool]($Endpoints -like 'Intune*')) } catch { Write-Warn "Audit lookup failed – ModifiedBy will be empty: $_" }
   }
-  $missingBaselineEndpoints = @($Endpoints | Where-Object { -not $baselineSnapshot.ContainsKey($_) })
-  $driftRows = Compare-Snapshots -Baseline $baselineSnapshot -Current $currentSnapshot -SelectedEndpoints $Endpoints -AuditLookup $auditLookup -CurrentCollectionStatus $script:LastSnapshotEndpointStatus -MissingBaselineEndpoints $missingBaselineEndpoints
-  Export-DriftReport -Rows $driftRows -RunFolder $runFolder -SelectedEndpoints $Endpoints -CurrentCollectionStatus $script:LastSnapshotEndpointStatus -MissingBaselineEndpoints $missingBaselineEndpoints
+  $missingBaselineEndpoints = @($Endpoints | Where-Object { -not $baselineSnapshot.Contains($_) })
+  $driftRows = Compare-Snapshots -Baseline $baselineSnapshot -Current $currentSnapshot -SelectedEndpoints $Endpoints `
+    -AuditLookup $auditLookup -CurrentCollectionStatus $script:LastSnapshotEndpointStatus -MissingBaselineEndpoints $missingBaselineEndpoints
+  $baselineReference = @{ name = $BaselineName; version = $BaselineVersion; tenantId = $script:ExpectedTenantId }
+  Export-DriftReport -Rows $driftRows -RunFolder $runFolder -SelectedEndpoints $Endpoints -BaselineReference $baselineReference `
+    -CurrentCollectionStatus $script:LastSnapshotEndpointStatus -MissingBaselineEndpoints $missingBaselineEndpoints
 }
 
-# ── Upload run to Blob ─────────────────────────────────────────────────────────
-
-if ($UploadToBlob -and $storageCtx) {
-  Upload-ToBlob -LocalFolder $runFolder -BlobPrefix "runs/$timestamp" `
-    -StorageCtx $storageCtx -SaContainerName $ContainerName
+if ($UploadToBlob) {
+  if ($transcriptStarted) {
+    Stop-Transcript | Out-Null
+    $transcriptStarted = $false
+  }
+  Upload-ToBlob -LocalFolder $runFolder -BlobPrefix "runs/$timestamp" -StorageCtx $storageCtx -SaContainerName $ContainerName
 }
 
 # ── Final summary ─────────────────────────────────────────────────────────────
 
 Write-Out ''
-Write-Ok "Done. Mode: $Mode"
+if ($script:IsRunbook) {
+  if ($Mode -eq 'CheckDrift' -and $UploadToBlob) {
+    $uploadedReport = Read-DriftJson -Path (Join-Path $runFolder 'DriftReport.json')
+    Format-DriftRunResult -RunId $timestamp -Report $uploadedReport
+  }
+  Write-Output "RunId: $timestamp"
+  Write-Output "Done. Mode: $Mode. Run folder: $runFolder"
+} else {
+  Write-Ok "Done. Mode: $Mode"
+}
 Write-Info "Run folder : $runFolder"
 if ($UploadToBlob -and $storageCtx) {
   Write-Info "Blob prefix: $ContainerName/runs/$timestamp"

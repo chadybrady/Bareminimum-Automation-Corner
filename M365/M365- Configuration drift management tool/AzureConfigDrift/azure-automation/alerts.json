@@ -1,0 +1,114 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "alertNamePrefix": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "metadata": {
+        "description": "Unique prefix for this runbook\u2019s three alerts."
+      }
+    },
+    "location": {
+      "type": "string",
+      "metadata": {
+        "description": "Region of the Log Analytics workspace."
+      }
+    },
+    "workspaceResourceId": {
+      "type": "string",
+      "metadata": {
+        "description": "Existing Log Analytics workspace receiving Azure Automation diagnostics."
+      }
+    },
+    "automationAccountResourceId": {
+      "type": "string",
+      "metadata": {
+        "description": "Full Azure resource ID of the Automation account."
+      }
+    },
+    "runbookName": {
+      "type": "string",
+      "metadata": {
+        "description": "Dedicated published runbook with a daily drift check."
+      }
+    },
+    "actionGroupResourceId": {
+      "type": "string",
+      "metadata": {
+        "description": "Existing Azure Monitor action group."
+      }
+    }
+  },
+  "variables": {
+    "automationIdArray": "[string(createArray(parameters('automationAccountResourceId')))]",
+    "runbookNameArray": "[string(createArray(parameters('runbookName')))]",
+    "automationIdLiteral": "[substring(variables('automationIdArray'), 1, sub(length(variables('automationIdArray')), 2))]",
+    "runbookNameLiteral": "[substring(variables('runbookNameArray'), 1, sub(length(variables('runbookNameArray')), 2))]",
+    "alerts": [
+      {
+        "suffix": "drift",
+        "description": "Drift detected or the drift result was inconclusive.",
+        "range": "PT1H",
+        "query": "AzureDiagnostics\n| where _ResourceId =~ {0}\n| where RunbookName_s =~ {1}\n| where Category == \"JobStreams\" and StreamType_s =~ \"Output\"\n| extend Payload = parse_json(ResultDescription)\n| where tostring(Payload.event) == \"AzureConfigDriftResult\" and toint(Payload.schemaVersion) == 1\n| where tostring(Payload.status) in (\"NoDrift\", \"DriftDetected\", \"Inconclusive\")\n| where tostring(Payload.status) in (\"DriftDetected\", \"Inconclusive\")"
+      },
+      {
+        "suffix": "job-failed",
+        "description": "The drift check job failed, was stopped or was suspended.",
+        "range": "PT1H",
+        "query": "AzureDiagnostics\n| where _ResourceId =~ {0}\n| where RunbookName_s =~ {1}\n| where Category == \"JobLogs\" and ResultType in~ (\"Failed\", \"Stopped\", \"Suspended\")"
+      },
+      {
+        "suffix": "missing-report",
+        "description": "A daily drift report has not been published within 26 hours.",
+        "range": "P2D",
+        "query": "AzureDiagnostics\n| where TimeGenerated > ago(26h)\n| where _ResourceId =~ {0}\n| where RunbookName_s =~ {1}\n| where Category == \"JobStreams\" and StreamType_s =~ \"Output\"\n| extend Payload = parse_json(ResultDescription)\n| where tostring(Payload.event) == \"AzureConfigDriftResult\" and toint(Payload.schemaVersion) == 1\n| where tostring(Payload.status) in (\"NoDrift\", \"DriftDetected\", \"Inconclusive\")\n| summarize PublishedReports = count()\n| where PublishedReports == 0"
+      }
+    ]
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Insights/scheduledQueryRules",
+      "apiVersion": "2023-12-01",
+      "name": "[concat(parameters('alertNamePrefix'), '-', variables('alerts')[copyIndex()].suffix)]",
+      "kind": "LogAlert",
+      "location": "[parameters('location')]",
+      "copy": {
+        "name": "alertRules",
+        "count": "[length(variables('alerts'))]"
+      },
+      "properties": {
+        "description": "[variables('alerts')[copyIndex()].description]",
+        "enabled": true,
+        "severity": 2,
+        "evaluationFrequency": "PT15M",
+        "windowSize": "PT1H",
+        "overrideQueryTimeRange": "[variables('alerts')[copyIndex()].range]",
+        "scopes": [
+          "[parameters('workspaceResourceId')]"
+        ],
+        "autoMitigate": true,
+        "criteria": {
+          "allOf": [
+            {
+              "query": "[format(variables('alerts')[copyIndex()].query, variables('automationIdLiteral'), variables('runbookNameLiteral'))]",
+              "operator": "GreaterThan",
+              "timeAggregation": "Count",
+              "threshold": 0,
+              "failingPeriods": {
+                "numberOfEvaluationPeriods": 1,
+                "minFailingPeriodsToAlert": 1
+              }
+            }
+          ]
+        },
+        "actions": {
+          "actionGroups": [
+            "[parameters('actionGroupResourceId')]"
+          ]
+        }
+      }
+    }
+  ]
+}

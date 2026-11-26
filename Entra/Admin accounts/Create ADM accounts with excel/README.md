@@ -19,7 +19,7 @@
 | Phase | Step | Action |
 |---|---|---|
 | 0 | 1 | Installs and imports required modules (`Microsoft.Graph.*`, `ImportExcel`) |
-| 0 | 2 | Connects to Microsoft Graph with the required scopes |
+| 0 | 2 | Signs out any saved Graph session, then prompts for an interactive Microsoft Graph sign-in with the required scopes |
 | 1 | 3 | Accepts `-ExcelPath` and `-GlobalDomain` as parameters or prompts interactively |
 | 1 | 4 | `-GenerateTemplate` switch creates a blank `.xlsx` template and exits |
 | 2 | 5 | Imports Excel rows and validates required columns (`FirstName`, `LastName`) |
