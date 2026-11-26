@@ -15,7 +15,7 @@
 
 ### `Win32ForceReinstallApp.ps1`
 
-Implements the latest techniques for forcing a Win32 app reinstall in Intune, including:
+Clears local Intune state for a Win32 app so the Intune Management Extension can evaluate it again. The script handles:
 
 - **GRS (Global Re-evaluation Schedule) hash discovery** — resets Intune's evaluation state for the app
 - **User SID-specific registry cleanup** — clears per-user installation tracking
@@ -55,7 +55,7 @@ After running the script, you **must also** remove any detection rule artifacts 
 - **Registry detection:** Remove the registry key used for detection
 - **MSI detection:** Uninstall the MSI product
 
-Once complete, Intune will re-evaluate the device on its next check-in and reinstall the app.
+Intune can retry installation once it reevaluates the app, if the assignment still requires it and the detection rule reports it as absent.
 
 ---
 

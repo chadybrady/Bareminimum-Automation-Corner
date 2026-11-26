@@ -46,7 +46,7 @@ else {
 }
 
 Import-Module -Name PnP.PowerShell -MinimumVersion '3.2.0' -Force -ErrorAction Stop
-Import-Module (Join-Path -Path $workerScriptDir -ChildPath 'SharePointInventoryInventory.psm1') -Force -ErrorAction Stop
+Import-Module (Join-Path -Path $workerScriptDir -ChildPath 'SharePointInventory.psm1') -Force -ErrorAction Stop
 # Note: Initialize-InventoryCsomLoadHelper is called lazily inside Invoke-LibraryInventory,
 # after a PnP connection has been established and CSOM types are guaranteed to be loaded.
 

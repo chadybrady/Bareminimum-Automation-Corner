@@ -67,7 +67,7 @@
 
 | Resource | Details |
 |---|---|
-| Azure Automation Account | PS7 runtime, System-Assigned Managed Identity enabled |
+| Azure Automation Account | PowerShell 7 runtime and system-assigned managed identity. The Winget deployment path requires a Windows worker to run `IntuneWinAppUtil.exe`. |
 | Azure Blob Storage | One container (e.g. `win32-packages`) |
 | Azure Event Grid | System topic on the Blob Storage account |
 | SharePoint Online | A site with a list named `Win32-App-Updates` |
@@ -350,10 +350,7 @@ Run `winget show <WingetPackageId>` locally, or leave it blank — the first run
 
 ## 🚀 Usage
 
-Review script parameters and run in a test environment first.
-```powershell
-.\Check-Win32AppVersions.ps1
-```
+Start the published check runbook with the Automation variables above. It writes `Pending Approval` to SharePoint items when it finds new versions. Use a separate tracking list when validating the setup.
 
 ## 🛡️ Security Notes
 

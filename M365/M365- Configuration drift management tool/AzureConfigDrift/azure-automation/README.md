@@ -47,13 +47,13 @@ $schedule = @{
 ./azure-automation/Register-DriftCheckSchedule.ps1 @schedule
 ```
 
-The helper links only `CheckDrift` and enables Blob upload for every scheduled run. Repeat with the same parameters to verify the existing link. Approve new baseline versions separately. For a baseline change or rollback, detach the existing link, then register a new schedule name with the intended immutable version. Wait for an active job to finish before detaching its schedule. Use `Unregister-AzAutomationScheduledRunbook` or the Azure portal to detach the link. [Manage Azure Automation schedules](https://learn.microsoft.com/en-us/azure/automation/shared-resources/schedules)
+The [schedule helper](Register-DriftCheckSchedule.ps1) links `CheckDrift` and enables Blob upload for every scheduled run. Repeat with the same parameters to verify the existing link. Approve new baseline versions separately. For a baseline change or rollback, detach the existing link, then register a new schedule name with the intended immutable version. Wait for an active job to finish before detaching its schedule. Use `Unregister-AzAutomationScheduledRunbook` or the Azure portal to detach the link. [Manage Azure Automation schedules](https://learn.microsoft.com/en-us/azure/automation/shared-resources/schedules)
 
 ## Enable monitoring
 
 1. Send the Automation account's `JobLogs` and `JobStreams` categories to the Log Analytics workspace using a diagnostic setting. [Forward Azure Automation job data](https://learn.microsoft.com/en-us/azure/automation/automation-manage-send-joblogs-log-analytics)
 2. After diagnostics is enabled, confirm a manual check uploaded its reports and emitted an output record with `event = AzureConfigDriftResult`. The record includes the run ID, result status and counts. It is emitted only after the Blob upload completes.
-3. Verify that the record is visible in the workspace and deploy the alert template with the resource IDs of that workspace, Automation account and an existing action group. Use a unique alert prefix per runbook.
+3. Verify that the record is visible in the workspace and deploy the [alert template](alerts.json) with the resource IDs of that workspace, Automation account and an existing action group. Use a unique alert prefix per runbook.
 
 ```powershell
 $monitoring = @{

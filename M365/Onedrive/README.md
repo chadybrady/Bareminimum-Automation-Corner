@@ -1,93 +1,28 @@
-# ☁️ OneDrive for Business
+# OneDrive for Business
 
-> Administer OneDrive for Business with Known Folder Move cleanup, local remediation, and personal-site recovery tools.
-
-
----
-
-## 📂 Contents
-
-| Item | Description |
+| Script | Purpose |
 |---|---|
-| [`Detect-OneDriveOldFolders.ps1`](./Detect-OneDriveOldFolders.ps1) | Detects leftover OneDrive .old folders for Intune Proactive Remediation. |
-| [`O4BUnlockLockedPersonalSites.ps1`](./O4BUnlockLockedPersonalSites.ps1) | Unlocks OneDrive personal sites currently set to NoAccess lock state. |
-| [`Remediate-OneDriveOldFolders.ps1`](./Remediate-OneDriveOldFolders.ps1) | Deletes detected OneDrive .old folders under user profiles. |
-| [`Remove-OneDriveKFMCloudFolders.ps1`](./Remove-OneDriveKFMCloudFolders.ps1) | Removes KFM cloud folders from targeted OneDrive accounts via Microsoft Graph. |
+| [Detect-OneDriveOldFolders.ps1](Detect-OneDriveOldFolders.ps1) | Reports local `OneDrive*.old` and `OneDrive*.old_*` folders under Windows user profiles. |
+| [Remediate-OneDriveOldFolders.ps1](Remediate-OneDriveOldFolders.ps1) | Permanently deletes the matching local folders. |
+| [Remove-OneDriveKFMCloudFolders.ps1](Remove-OneDriveKFMCloudFolders.ps1) | Removes selected Known Folder Move folders from users' OneDrive accounts in the cloud. |
+| [O4BUnlockLockedPersonalSites.ps1](O4BUnlockLockedPersonalSites.ps1) | Unlocks OneDrive personal sites in the `NoAccess` state. |
 
-## 📄 Scripts
+## Clean up local OneDrive folders
 
-| Script | Type | Description |
-|---|---|---|
-| `Detect-OneDriveOldFolders.ps1` | Detection | Detects leftover `.old` OneDrive folders under `C:\Users` |
-| `Remediate-OneDriveOldFolders.ps1` | Remediation | Removes leftover `.old` OneDrive folders |
-| `Remove-OneDriveKFMCloudFolders.ps1` | Remediation | Removes cloud-backed KFM folders from local devices |
-| `O4BUnlockLockedPersonalSites.ps1` | Admin | Unlocks locked OneDrive for Business personal sites |
+Upload the detection and remediation scripts to the same Intune Remediations package and run in SYSTEM context. Run detection first and confirm that users no longer need the data in the matching folders before assigning remediation.
 
----
+## Remove Known Folder Move folders in the cloud
 
-## 📋 Overview
+Run `./Remove-OneDriveKFMCloudFolders.ps1` from an administrative PowerShell session. The script requires PowerShell 5.1 or later and the Microsoft Graph Users, Files, and Groups modules. It prompts for delegated or client-credentials sign-in, target users or groups, and test or live mode. See the script header for the requested Graph permissions.
 
-### Proactive Remediation Pair — OneDrive `.old` Folder Cleanup
+Use test mode to confirm the target accounts and folder names. In live mode the script deletes the matching cloud folders through Graph. Confirm that any needed data has been migrated before live deletion.
 
-`Detect-OneDriveOldFolders.ps1` + `Remediate-OneDriveOldFolders.ps1`
+## Unlock personal sites
 
-Deploy these as an **Intune Proactive Remediation** pair to automatically clean up remnant `.old` and `.old_<timestamp>` OneDrive folders left behind after KFM operations. These folders can confuse users and consume disk space.
+Use the `Microsoft.Online.SharePoint.PowerShell` module and sign in as a SharePoint Administrator. The script targets all discovered personal sites with the `NoAccess` lock state. Review the list with `-WhatIf` before removing the lock.
 
-**Detection logic:** Scans all user profiles under `C:\Users` for folders matching `OneDrive*.old` or `OneDrive*.old_*` patterns.
-
----
-
-### Known Folder Move Cloud Folder Cleanup
-
-`Remove-OneDriveKFMCloudFolders.ps1`
-
-Removes KFM-redirected cloud folders from devices — useful during KFM policy rollback or when cleaning up devices for re-enrollment.
-
----
-
-### Unlock Locked Personal Sites
-
-`O4BUnlockLockedPersonalSites.ps1`
-
-Unlocks OneDrive for Business personal sites that have been placed in a locked state (e.g., after a user licence change or compliance hold). Useful for administrators managing licence transitions at scale.
-
----
-
-## ⚙️ Prerequisites
-
-- PowerShell 5.1 or later
-- **Proactive Remediation scripts:** No additional modules; runs in SYSTEM context
-- **O4BUnlockLockedPersonalSites:** SharePoint Online Management Shell or PnP.PowerShell
-- SharePoint/OneDrive Administrator role (for personal site unlock)
-
----
-
-## 🔧 Intune Deployment (Detect + Remediate)
-
-1. Navigate to **Devices → Scripts and remediations → Remediations**
-2. Create a new Remediation package
-3. Upload `Detect-OneDriveOldFolders.ps1` as the **Detection script**
-4. Upload `Remediate-OneDriveOldFolders.ps1` as the **Remediation script**
-5. Run in **System** context
-6. Configure a schedule and assign to the target device group
-
----
-
-## 🔗 Related Links
-
-- [OneDrive Known Folder Move](https://learn.microsoft.com/en-us/onedrive/redirect-known-folders)
-- [Intune Proactive Remediations](https://learn.microsoft.com/en-us/mem/intune/fundamentals/remediations)
-- [Manage OneDrive with PowerShell](https://learn.microsoft.com/en-us/onedrive/manage-onedrive-using-powershell)
-
-## 🚀 Usage
-
-Review script parameters and run in a test environment first.
 ```powershell
-.\Detect-OneDriveOldFolders.ps1
+./O4BUnlockLockedPersonalSites.ps1 -TenantAdminUrl 'https://contoso-admin.sharepoint.com' -WhatIf
 ```
 
-## 🛡️ Security Notes
-
-- Pilot detect/remediate scripts with a small Intune device group before broad assignment.
-- Use tenant admin roles only for scripts that require Graph or SharePoint admin operations.
-- Run `Remove-OneDriveKFMCloudFolders.ps1` in test mode first and confirm target scope before live deletion.
+[Back to Microsoft 365](../README.md)

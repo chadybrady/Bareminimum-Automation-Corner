@@ -38,6 +38,8 @@ For every object whose primary SMTP address matches the source domain, the scrip
 
 ### PowerShell modules
 
+The script requires PowerShell 5.1 or later. Start with `-WhatIf` and review which existing SMTP aliases will be removed.
+
 Installed automatically if missing (current user scope):
 
 | Module | Minimum version |

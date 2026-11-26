@@ -14,11 +14,11 @@
 
 ## ✨ Features
 
-- Uses `Microsoft.Entra` and `New-EntraGroup`
+- Signs in with `Microsoft.Entra` and creates the group through Microsoft Graph
 - Prompts for group name, alias, visibility, and optional behavior flags
 - Can disable welcome emails (`WelcomeEmailDisabled`)
 - Can set SharePoint provisioning to on-demand (`ProvisionSiteOnDemand`)
-- Does **not** create a Teams team
+- Optionally provisions a Teams team after group creation
 
 ---
 
@@ -37,15 +37,13 @@
 .\Create-M365Group-NoTeamNoSite.ps1
 ```
 
-The script prompts for the display name, alias, visibility, welcome-email behavior, and on-demand SharePoint provisioning.
+The script prompts for the display name, alias, visibility, and group behavior. The defaults create a private group, suppress the welcome email, and defer SharePoint site provisioning. Team creation is opt-in.
 
 ---
 
 ## ⚠️ SharePoint Provisioning
 
 `ProvisionSiteOnDemand` defers site provisioning so a SharePoint site is not automatically created at group creation time. The site can still be created later when workloads require it.
-
----
 
 ---
 

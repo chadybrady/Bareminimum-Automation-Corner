@@ -1,6 +1,6 @@
 # Entra user provisioning
 
-`Create-EntraUserBulkAndSingle.ps1` creates **cloud-only Member users** interactively or from CSV/XLSX input. It does not modify existing users, invite Guests, assign licenses, add groups, or configure mailboxes.
+[Create-EntraUserBulkAndSingle.ps1](Create-EntraUserBulkAndSingle.ps1) creates **cloud-only Member users** interactively or from CSV/XLSX input. It does not modify existing users, invite Guests, assign licenses, add groups, or configure mailboxes.
 
 ## Requirements
 
@@ -15,7 +15,7 @@ The script installs and imports its Microsoft Graph dependencies when needed. It
 
 ## Input columns
 
-The existing English template remains supported. A supplied Swedish worksheet can also use the headers below; `Visningsnamn` takes precedence over `Namn` for the display name.
+CSV and Excel files can use the English or Swedish headers below. `Visningsnamn` takes precedence over `Namn` for the display name. The first four fields are required.
 
 | Entra ID property | English header | Swedish header |
 |---|---|---|
@@ -41,7 +41,7 @@ Optional:
 - `AccountEnabled` — defaults to `true`; accepts `true/false`, `yes/no`, or `1/0`
 - `ManagerUserPrincipalName` — resolves and assigns the manager after creation; the manager may be another user in the same input
 
-`Beskrivning` maps to the Graph `aboutMe` property. Microsoft Graph requires `aboutMe` to be set after user creation, so the script sends it in a separate `PATCH /v1.0/users/{id}` request only after a successful user `POST`. The supplied source does not contain a cloud-writable equivalent for the Windows 2000 logon name, so it is used as the mail nickname.
+`Beskrivning` maps to the Graph `aboutMe` property. Microsoft Graph requires `aboutMe` to be set after user creation, so the script sends it in a separate `PATCH /v1.0/users/{id}` request only after a successful user `POST`. The script uses the Windows 2000 logon name from the input as the mail nickname.
 
 ### Swedish source creation marker
 
@@ -53,7 +53,7 @@ When the input includes `Redan Skapad:`, the script evaluates it before connecti
 
 The script never changes the source CSV or XLSX, including the marker column. It writes this disposition and the original marker only to the password-free results file.
 
-Use `UserImportTemplate.csv` as the header and formatting reference. XLSX uses the first worksheet unless `-WorksheetName` is supplied.
+Copy [UserImportTemplate.example.csv](UserImportTemplate.example.csv) to `Users.csv` and replace the sample row. XLSX uses the first worksheet unless `-WorksheetName` is supplied.
 
 ## Safe operation
 
@@ -63,11 +63,11 @@ Preview interactive creation:
 
 Preview a CSV:
 
-    ./Create-EntraUserBulkAndSingle.ps1 -SourcePath ./UserImportTemplate.csv -WhatIf
+    ./Create-EntraUserBulkAndSingle.ps1 -SourcePath ./Users.csv -WhatIf
 
 Create from CSV:
 
-    ./Create-EntraUserBulkAndSingle.ps1 -SourcePath ./UserImportTemplate.csv -AllowPlainTextPasswordExport
+    ./Create-EntraUserBulkAndSingle.ps1 -SourcePath ./Users.csv -AllowPlainTextPasswordExport
 
 Create from an Excel worksheet:
 

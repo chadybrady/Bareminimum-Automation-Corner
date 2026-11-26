@@ -48,7 +48,7 @@ Connects to Exchange Online and disables a curated list of Viva and Copilot feat
 - PowerShell 5.1 or later
 - `ExchangeOnlineManagement` module (auto-installed if missing)
 - `MicrosoftTeams` module (auto-installed if missing)
-- **Required Role:** Exchange Administrator
+- Administrative access for Viva feature policies in Exchange Online and app management in Teams.
 
 ---
 
@@ -61,9 +61,10 @@ Connects to Exchange Online and disables a curated list of Viva and Copilot feat
 The script will:
 1. Prompt whether to install required modules
 2. Connect to Exchange Online
-3. Disable all features in the `$FeatureIDs` array
+3. Remove existing Viva policies for feature IDs in `$FeatureIDs` and create tenant-wide disabled policies using the explicit `Add-VivaModuleFeaturePolicy` calls.
+4. Connect to Teams PowerShell and block the app IDs listed in `$VivaApps` and `$CopilotApps`.
 
-**To customise which features are disabled,** edit the `$FeatureIDs` array at the top of the script before running.
+Review the removal list, policy creation calls, and app IDs together before running.
 
 ---
 
@@ -71,7 +72,7 @@ The script will:
 
 - Changes apply **tenant-wide** — all users will be affected.
 - Some features may require additional licences (e.g., Viva Insights P1/P2) to be present before they can be disabled.
-- To re-enable a feature, use the corresponding `Enable-` command or remove it from the `$FeatureIDs` array.
+- Record current policy settings and app availability if you will need to restore them. Rerunning with a shorter feature list does not restore removed policies.
 
 ---
 
@@ -82,6 +83,4 @@ The script will:
 
 ## 🛡️ Security Notes
 
-- Use least-privilege permissions and avoid storing credentials in plaintext.
-- Validate results in test/report-only mode before production rollout.
-- Treat exported reports as potentially sensitive tenant data.
+The script removes and creates Viva policies and blocks Teams apps during execution. Validate the predefined changes in a separate tenant.

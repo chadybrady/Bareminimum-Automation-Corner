@@ -11,11 +11,7 @@ Version 1.9 adds immutable baseline versions, workload permission discovery and 
 
 ---
 
-## 📂 Contents
-
-| Item | Description |
-|---|---|
-| [`AzureConfigDrift.ps1`](./AzureConfigDrift.ps1) | Captures configuration snapshots and detects drift across Entra ID, Intune, Microsoft 365, and Exchange Online tenant policies. |
+Run [AzureConfigDrift.ps1](AzureConfigDrift.ps1). For scheduled deployment, see [Azure Automation and alerts](azure-automation/README.md).
 
 ## 📋 Contents
 
@@ -99,7 +95,7 @@ Version 1.9 adds immutable baseline versions, workload permission discovery and 
 | `-AuthMethod` | String | `Interactive` | `Interactive` (browser pop-up), `DeviceCode` (headless/SSH), or `ClientCredentials` (app-only via Enterprise Application client secret) |
 | `-TenantId` | String | — | Expected tenant ID. Required for client credentials. Otherwise, drift checks use the tenant recorded in the approved version. |
 | `-ClientId` | String | — | App Registration Application (client) ID. Required when `-AuthMethod ClientCredentials` |
-| `-ClientSecret` | String | — | App Registration client secret. Required when `-AuthMethod ClientCredentials`. Pass via `$env:VAR` to avoid plain-text exposure |
+| `-ClientSecret` | SecureString | — | App registration client secret for `ClientCredentials`. Load it from a secret store and pass it as a `SecureString`. |
 | `-IncludeAuditData` | Switch | — | Fetch Intune and Entra audit logs to populate `ModifiedBy` in drift rows. Requires `AuditLog.Read.All` |
 
 ---
@@ -109,13 +105,13 @@ Version 1.9 adds immutable baseline versions, workload permission discovery and 
 ### PowerShell
 
 - **PowerShell 7.0 or higher** is required.
-- `Exchange*` endpoints require **PowerShell 7.4 or higher**. The current ExchangeOnlineManagement 3.10 release requires PowerShell 7.6; the tool automatically installs and uses version 3.9.2 on PowerShell 7.4–7.5.
+- `Exchange*` endpoints require **PowerShell 7.4 or higher**. The tool selects ExchangeOnlineManagement 3.9.2 and installs that version if missing.
 
 ### PowerShell Modules
 
 | Module | Required when |
 |---|---|
-| `Microsoft.Graph.Authentication` | Always (auto-installed if missing) |
+| `Microsoft.Graph.Authentication` | Snapshot and drift collection (auto-installed if missing) |
 | `MicrosoftTeams` | `TeamsTenantPolicies` is selected; auto-installed if missing |
 | `ExchangeOnlineManagement` | Any `Exchange*` endpoint is selected; auto-installed if missing |
 | `Az.Accounts` | Azure Automation (Managed Identity), `ClientCredentials` with `-StorageAccountName`, or blob operations |
@@ -314,7 +310,7 @@ Keep `SetBaseline` out of scheduled checks. Assign the appropriate Graph read ap
 | Limitation | Detail |
 |---|---|
 | **PIM eligibility requires Entra ID P2** | Eligible assignment collection under `EntraDirectoryRoles` requires an Entra ID P2 (or equivalent) licence. If eligible assignments cannot be collected, the endpoint is marked incomplete. |
-| **Audit log lookback is 30 days** | Microsoft Graph audit logs retain data for a maximum of 30 days. `ModifiedBy` cannot be populated for changes older than this window. |
+| **Audit log lookback is 30 days** | The script queries a 30-day window. Tenant retention can shorten the available history. |
 | **`ModifiedBy` is best-effort** | Audit log matching is performed by resource ID; the newest matching event wins. If a resource was modified multiple times or by automated processes, the result may not reflect the most operationally relevant actor. |
 | **No individual resource enumeration** | The M365 and Exchange collectors intentionally don't enumerate individual SharePoint sites, OneDrive accounts, Microsoft 365 Groups, Teams, channels, mailboxes, recipients, message content, mailbox permissions, or mailbox-level settings. This keeps snapshots focused on the policies governing all of them. |
 | **SharePoint / OneDrive Graph coverage** | The tenant settings endpoint doesn't expose all classic SharePoint administration properties, per-site settings, sharing links, item-level permissions, quotas, retention, or lock state. Use SharePoint Online Management Shell or PnP.PowerShell for those surfaces. |
@@ -351,7 +347,6 @@ Contributions, bug reports, and feature requests are welcome:
 - Grant only the Microsoft Graph read permissions required by the selected endpoints.
 - Use a dedicated Teams Administrator account for `TeamsTenantPolicies`; it creates a separate delegated MicrosoftTeams session.
 - Use an Exchange role with only the cmdlet permissions required for selected `Exchange*` endpoints; Exchange Online opens a separate delegated session.
-- Restrict and protect snapshots: tenant policy, group governance, mail flow, and security posture data are tenant-sensitive.
 - Protect snapshots, baselines, reports, and audit metadata as tenant-sensitive information.
 - Review detected drift before making any remediation changes outside this tool.
 

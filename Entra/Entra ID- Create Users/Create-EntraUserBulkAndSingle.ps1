@@ -41,7 +41,7 @@
     Previews an interactively entered user without changing Entra ID.
 
 .EXAMPLE
-    ./Create-EntraUserBulkAndSingle.ps1 -SourcePath ./UserImportTemplate.csv -AllowPlainTextPasswordExport
+    ./Create-EntraUserBulkAndSingle.ps1 -SourcePath ./Users.csv -AllowPlainTextPasswordExport
     Creates valid source users, writes password-free results and a separate plaintext
     password handoff CSV. Securely distribute and delete the password file immediately.
 

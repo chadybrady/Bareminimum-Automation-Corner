@@ -24,14 +24,14 @@ Deploys a set of foundational Conditional Access policies to protect your tenant
 | Policy | Name | Requires |
 |---|---|---|
 | CA001 | Require MFA for administrators | Entra P1+ |
-| CA002 | Require phishing-resistant MFA for administrators | Entra P1+ |
+| CA002 | Requires MFA and a compliant device for the selected administrator roles. The policy name says phishing-resistant MFA, but the script sets the generic MFA grant control. | Entra P1+ |
 | CA005 | Block legacy authentication | Entra P1+ |
 | CA007 | Require MFA for all users | Entra P1+ |
 | CA008 | Require MFA for Azure management | Entra P1+ |
 | CA009 | Sign-in risk-based MFA | **Entra ID P2** |
 | CA010 | User risk-based password change | **Entra ID P2** |
 | CA012 | Require compliant device | Entra P1+ |
-| CA017 | Reauthentication on unmanaged devices | Entra P1+ |
+| CA017 | Sets a one-hour sign-in frequency and disables persistent browser sessions. It targets browser clients without a managed-device filter. | Entra P1+ |
 
 > ℹ️ CA009 and CA010 are only created when you answer **Y** to the Entra ID P2 licence prompt.
 
@@ -65,7 +65,7 @@ The script will interactively prompt for:
 
 ## 🛡️ Best Practices
 
-- Run in **Report-Only** mode first: answer `Y` when prompted.
+- Answer `Y` at the report-only prompt. Other responses select enforcement. Review the resulting policies before enabling them.
 - Verify Break Glass accounts are in the exclusion group **before** enforcing policies.
 - The script automatically disconnects from Entra ID and cleans up imported modules after completion.
 

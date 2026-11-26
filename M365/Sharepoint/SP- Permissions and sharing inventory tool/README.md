@@ -1,209 +1,77 @@
-# SharePoint-prinsesstårta
+# SharePoint file and permissions inventory
 
-Det här paketet inventerar filer och tilldelade SharePoint-behörigheter i flera
-sajter utan att ändra något i SharePoint.
+[Invoke-SpoInventory.ps1](Invoke-SpoInventory.ps1) inventories current files and SharePoint role assignments across a configured list of sites. It reads SharePoint and writes CSV and Excel reports locally.
 
-## Förberedelser
+## Requirements
 
-Krav: PowerShell 7.4 eller senare och PnP.PowerShell 3.2.0 eller senare.
-Inventeringsskriptet använder den nyaste kompatibla version som finns
-installerad; installationsskriptet gör inget om kravet redan är uppfyllt.
+- PowerShell 7.4 or later and PnP.PowerShell 3.2.0 or later.
+- An Entra app registration configured for certificate-based SharePoint access, with permission to read the configured sites, libraries, and role assignments. [PnP PowerShell certificate authentication](https://pnp.github.io/powershell/cmdlets/Connect-PnPOnline.html#example-7)
+- A Base64-encoded PFX loaded from a secret store into the current process's `SPO_INVENTORY_CERT_BASE64` environment variable. Set `SPO_INVENTORY_CERT_PASSWORD` when the PFX is password-protected.
 
-1. Rotera certifikatet som tidigare delades i chatten. Lägg det nya Base64-kodade
-   PFX-värdet i en hemlighetsbutik eller i processens miljövariabel – aldrig i
-   skriptet eller i `sites.csv`.
-2. Fyll i de exakta HTTPS-URL:erna i `sites.csv`. Behåll `Enabled=true` för sajter
-   som ska köras och lägg till nya rader för nästa 20 sajter.
-3. Installera PnP.PowerShell för din användare och kontrollera att
-   appregistreringen har läsbehörighet till alla valda sajter:
-
-   ```powershell
-   ./Install-Dependencies.ps1 -Verbose
-   ```
-
-   Kör `./Install-Dependencies.ps1 -WhatIf` för att se vad som skulle installeras
-   utan att ändra den lokala datorn.
-
-4. Kör de lokala regressionstesterna innan första livekörningen:
-
-   ```powershell
-   ./Test-SharePointInventory.ps1
-   ```
-
-   Testerna ansluter inte till SharePoint och behöver därför inget certifikat.
-
-## Körning
+[Install-Dependencies.ps1](Install-Dependencies.ps1) installs PnP.PowerShell for the current user if a compatible version is missing.
 
 ```powershell
-$env:SPO_INVENTORY_CERT_BASE64 = '<hämta-från-din-hemlighetsbutik>'
+./Install-Dependencies.ps1 -WhatIf
+./Install-Dependencies.ps1
+```
+
+## Run an inventory
+
+Copy [sites.example.csv](sites.example.csv) to `sites.csv`. Replace the placeholder with the full HTTPS site URL, set `Enabled` to `true`, and add one row per site. To use a site list stored elsewhere, pass its path with `-SitesCsvPath`.
+
+After loading the certificate into the environment, start with one site and review the report before adding the rest.
+
+```powershell
 ./Invoke-SpoInventory.ps1 `
-  -Tenant 'eltelgroup.onmicrosoft.com' `
-  -ClientId '<app-registration-client-id>' `
-  -Verbose
+    -Tenant 'contoso.onmicrosoft.com' `
+    -ClientId '11111111-2222-3333-4444-555555555555' `
+    -OutputFormat Csv
 ```
 
-CSV är standardformatet. Använd `-OutputFormat Xlsx` för enbart den samlade
-arbetsboken eller `-OutputFormat Both` för både CSV och XLSX.
+| Parameter | Effect |
+|---|---|
+| `-OutputPath` | Sets the base directory for timestamped runs. Defaults to `reports` alongside the script. |
+| `-OutputFormat` | Writes CSV (`Csv`, the default), a consolidated workbook (`Xlsx`), or both (`Both`). |
+| `-IncludeSubsites:$false` | Limits scanning to the configured sites. Subsites are included by default. |
+| `-ExcludeHiddenLibraries` | Skips hidden document libraries. |
+| `-NoProgress` | Disables the live terminal status view. |
+| `-SiteWorkers` | Runs sites in parallel in up to 16 processes. The default of 0 scans sites sequentially. |
+| `-PermissionWorkers` | Sets the count of permission worker processes per active site, from 0 to 8. Defaults to 4. A value of 0 reads permissions in the site process. |
+| `-PermissionBatchSize` | Sets the number of permission scopes in a worker batch. Defaults to 25. |
+| `-PageSize`, `-MinimumPageSize` | Set the starting and smallest page sizes for file metadata. Defaults are 2,000 and 100. |
+| `-RetryCount`, `-RetryDelaySeconds` | Set retries and the initial backoff after transient failures. Defaults are three retries starting after five seconds. |
 
-Körningen visar som standard en uppdaterande statusvy i terminalen med aktuell
-sajt, webb, bibliotek, sidstorlek, hämtade/bearbetade objekt, förlopp och
-återförsök. Metadatafasen visar dessutom antal SharePoint-anrop, senaste
-sidtiden, objekt per sekund och uppskattad återstående tid. Under
-behörighetsfasen visas även aktiva/slutförda workers,
-behandlade scopes, batcher, retries, throttling och seriell fallback. Stäng av
-statusvyn för CI eller rena loggkörningar med `-NoProgress`.
+Increasing site workers and permission workers together increases simultaneous SharePoint requests. If a permission worker leaves incomplete scopes, the site process retries those scopes serially. Review `failures.csv` or the workbook's error sheets before relying on the report.
 
-Som standard läses unika fil- och mappbehörigheter av fyra separata lokala
-`pwsh`-processer, 25 scopes per batch. Filmetadata, SharePoint-paging samt webb-
-och biblioteksbehörigheter förblir sekventiella. Varje worker skapar en egen
-PnP-anslutning och ärver certifikatets miljövariabel från huvudprocessen;
-certifikatvärdet, PnP-anslutningar och CSOM-objekt skrivs aldrig till en kö,
-kommandorad eller rapport.
-
-```powershell
-./Invoke-SpoInventory.ps1 -Tenant 'eltelgroup.onmicrosoft.com' -ClientId '<app-registration-client-id>' `
-  -PermissionWorkers 4 -PermissionBatchSize 25
-```
-
-`-PermissionWorkers` tillåter 0–8. Värdet `0` kör alla behörigheter seriellt i
-huvudprocessen och `1` använder en separat worker. Tomma workerpartitioner
-startar ingen process. Om en worker kraschar, throttlas slutgiltigt eller lämnar
-en partiell journal läser huvudprocessen endast dess inkompletta scopes en sista
-gång seriellt. Filmetadata behålls även om ett enskilt behörighetsscope därefter
-fortfarande misslyckas.
-
-`-SiteWorkers` tillåter 0–16 och styr parallell körning på sajtnivå. Standardvärdet
-`0` behåller den tidigare seriella sajtloopen. Varje sajtworker kör sin egen
-webb-/metadatafas och startar därefter sina lokala permission-workers. Den
-parallella dashboarden visar klara/körande sajter samt summerade filer och
-behörighetsscopes.
-
-```powershell
-./Invoke-SpoInventory.ps1 -Tenant 'eltelgroup.onmicrosoft.com' -ClientId '<app-registration-client-id>' `
-  -SiteWorkers 4 -PermissionWorkers 4 -PermissionBatchSize 25
-```
-
-Vid timeout eller tillfälliga SharePoint-fel gör skriptet som standard tre
-återförsök. Det väntar 5, 10 och 20 sekunder och använder normalt sidföljden
-2 000, 1 000, 500 och slutligen 100 objekt. Metadatafälten och
-`HasUniqueRoleAssignments` och den nativa pagingpositionen laddas i samma CSOM-
-request, så varje lyckad sida kräver endast en SharePoint-rundresa före lokal
-bearbetning. Stora bibliotek läses med en ofiltrerad `RecursiveAll`-vy och
-SharePoints inbyggda pagingtoken, vilket undviker listvytröskeln som kan utlösas
-av CAML-filter och sortering. Varje sida använder dessutom CSOM-samlingens egen
-kontext, så lokala permission-workers kan inte lämna efter sig en felaktig
-kontextreferens till nästa bibliotek. Varje token sparas först när hela sidan är
-färdigjournalförd. Ett återförsök fortsätter därför från senast färdiga sida
-och en ofärdig sida skrivs aldrig till slutrapporten. Om SharePoint returnerar
-en full sida utan pagingtoken samtidigt som fler objekt rapporteras stoppar
-skriptet biblioteket i stället för att skapa en tyst avhuggen rapport. Dessa
-värden kan ändras vid körning:
-
-```powershell
-./Invoke-SpoInventory.ps1 -Tenant 'eltelgroup.onmicrosoft.com' -ClientId '<app-registration-client-id>' `
-  -PageSize 2000 -MinimumPageSize 100 -RetryCount 3 -RetryDelaySeconds 5
-```
-
-Ett lösenordsskyddat PFX stöds genom att lägga lösenordet i
-`SPO_INVENTORY_CERT_PASSWORD` före körningen. Efter körningen kan processens
-miljövariabler rensas.
+Clear the process environment variables after the run.
 
 ```powershell
 Remove-Item Env:SPO_INVENTORY_CERT_BASE64 -ErrorAction SilentlyContinue
 Remove-Item Env:SPO_INVENTORY_CERT_PASSWORD -ErrorAction SilentlyContinue
 ```
 
-Ange `-IncludeSubsites:$false` om subsajter inte ska tas med och
-`-ExcludeHiddenLibraries` om dolda bibliotek ska hoppas över.
+## Reports
 
-## Rapport
+Each site's CSV directory contains the following files. CSV uses comma-separated UTF-8 with BOM, and timestamps are written in UTC.
 
-Standardkörningen skapar en rapportmapp med tre CSV-filer per sajt:
+| File | Contents |
+|---|---|
+| `files.csv` | One row per file with path, size, creator, modification data, and its effective `PermissionScopeKey`. |
+| `permissions.csv` | Role assignments for each scanned permission scope. |
+| `scopes.csv` | Unique scopes and their inheritance status. |
+| `failures.csv` | Collection errors across the run. This file is in the run's root. |
+| `sites.csv`, `libraries.csv`, `summary.json` | Site and library status, run settings, metrics, and totals. These files are in the run's root. |
 
-```text
-reports/sharepoint-inventory-<UTC-tid>/
-├── 001-Team-Göteborg/
-│   ├── files.csv
-│   ├── permissions.csv
-│   └── scopes.csv
-├── 002-Distrikt-Nord/
-│   ├── files.csv
-│   ├── permissions.csv
-│   └── scopes.csv
-├── 003-Team-Uppsala/
-│   ├── files.csv
-│   ├── permissions.csv
-│   └── scopes.csv
-├── failures.csv
-├── sites.csv
-├── libraries.csv
-└── summary.json
-```
-
-CSV-filerna skrivs strömmande som kommaseparerad UTF-8 med BOM. Text med
-kommatecken, citattecken eller radbrytningar escapes enligt CSV-standarden och
-datum lagras som ISO 8601 UTC. Även en tom eller otillgänglig sajt får tre filer
-med korrekta kolumnrubriker.
-
-`files.csv` innehåller en rad per aktuell fil med sökväg, storlek, skapad,
-ändrad, skapad av, ändrad av och `PermissionScopeKey`. `permissions.csv`
-innehåller tilldelade roller per scope och `scopes.csv` beskriver själva scopen,
-brutet arv och tilldelningstyp.
-
-De globala rapporterna innehåller fel, status per sajt, status per bibliotek och
-körningsinställningar. `libraries.csv` och `summary.json` redovisar dessutom
-initial/slutlig sidstorlek, metadataanrop, metadatatid, metadatahastighet,
-workerantal, permission-batcher, worker-retries, throttlinghändelser,
-fallback-scopes och separat behörighetstid. Ett biblioteksfel stoppar inte
-exporten av redan färdigställda bibliotek eller efterföljande sajter.
+The inventory covers current file metadata and SharePoint role assignments. Group membership, individual sharing-link recipients, version history, and recycle bin items are outside its coverage.
 
 ### Power BI
 
-Använd Power BI:s mappanslutning mot den tidsstämplade rapportmappen. Skapa tre
-frågor genom att filtrera filnamnet till `files.csv`, `permissions.csv`
-respektive `scopes.csv` och kombinera filerna i varje fråga. Alla filer av samma
-typ har identiskt schema och innehåller `SiteName` och `SiteUrl`.
+Connect Power BI to the timestamped report directory. Combine the per-site CSV files with the same filename into three tables. Relate `scopes` to both `files` and `permissions` with one-to-many relationships on `PermissionScopeKey`.
 
-Bygg relationerna via `PermissionScopeKey`:
+### Excel
 
-- `scopes` 1 → många `files`
-- `scopes` 1 → många `permissions`
+`-OutputFormat Xlsx` and `Both` write `sharepoint-inventory.xlsx`. The workbook uses Swedish sheet names, including `Översikt` (overview), `Filer_001` (files), `Behörigheter_001` (permissions), `Scopes_001` (scopes), `Fel_001` (errors), `Sajter` (sites), and `Bibliotek` (libraries). High-volume sheets split at 900,000 data rows.
 
-Det undviker att filmetadata dupliceras för varje användare, grupp eller roll.
+Reports and any `.staging` journals retained after a failed export may contain names, permissions, and file metadata. Store them with restricted access.
 
-### Valfri XLSX
-
-Med `-OutputFormat Xlsx` eller `Both` skapas även
-`sharepoint-inventory.xlsx`. Arbetsboken innehåller:
-
-Arbetsboken innehåller följande flikar:
-
-- `Översikt` – körningstid, inställningar, totalsiffror, återförsök och fel.
-- `Filer_001` – en rad per aktuell fil: sökväg, storlek, skapad, ändrad, skapad
-  av, ändrad av samt `PermissionScopeKey`. Datum skrivs som riktiga
-  Excel-datumceller.
-- `Behörigheter_001` – rolltilldelningar på webb-, bibliotek-, mapp- och
-  filscopes. Koppla mot `Filer_*` via `PermissionScopeKey`.
-- `Scopes_001` – en unik rad per scope, även när scopen saknar tilldelningar som
-  kan läsas. `IsUnique` visar brutet arv och `AssignmentType` skiljer direkta
-  tilldelningar från den konfigurerade rotwebbens ärvda utgångsläge.
-- `Fel_001` – fel som inte hindrade inventeringen av övriga sajter eller
-  bibliotek.
-- `Sajter` och `Bibliotek` – resultat, volym, varaktighet, sidstorlek,
-  återförsök och fel per körd enhet.
-- `Om rapporten` – definitioner och avgränsningar.
-
-Alla volymflikar (`Filer_*`, `Behörigheter_*`, `Scopes_*` och `Fel_*`) delas
-automatiskt vid 900 000 datarader per flik, under Excels hårda radgräns.
-
-Under körningen används en intern journal i rapportmappen för att kunna läsa
-mycket stora bibliotek sida för sida. Den tas bort efter att `sharepoint-inventory.xlsx`
-eller CSV-rapporterna har skrivits utan fel. Om exporten avbryts lämnas journalen
-kvar för felsökning; den innehåller samma filmetadata som rapporten och ska
-hanteras som känslig. Worker-köer, completion-markörer och statusjournaler ligger
-också enbart under `.staging`; de innehåller scope- och principaldata men inga
-certifikatvärden eller lösenord.
-
-Tilldelade grupper redovisas som grupper; deras medlemmar och mottagare av
-delningslänkar expanderas inte. Principaltypen normaliseras till `Person`,
-`SharePointGroup` eller `EntraGroup` när SharePoint kan avgöra typen.
+[Back to SharePoint Online](../README.md)

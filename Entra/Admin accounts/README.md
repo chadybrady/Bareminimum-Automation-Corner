@@ -1,46 +1,5 @@
-# 👤 Admin Accounts
+# Admin accounts
 
-> Bulk-provision Entra ID administrative accounts from Excel with structured UPNs, group memberships, permanent roles, and PIM-eligible assignments.
+[Create admin accounts from Excel](Create%20ADM%20accounts%20with%20excel/README.md) documents the template generator and provisioning script. The tool supports group membership, direct role assignments, and eligible assignments through Privileged Identity Management (PIM).
 
----
-
-## 📂 Contents
-
-| Folder | Description |
-|---|---|
-| [`Create ADM accounts with excel/`](./Create%20ADM%20accounts%20with%20excel/) | Bulk-creates admin accounts from an Excel template with optional group memberships, permanent roles, and PIM-eligible roles |
-
----
-
-## ⚙️ Prerequisites
-
-- **PowerShell 7+**
-- `Microsoft.Graph` PowerShell SDK — `Install-Module Microsoft.Graph`
-- `ImportExcel` module — `Install-Module ImportExcel`
-- **Required Graph scopes:**
-  - `User.ReadWrite.All`
-  - `Group.ReadWrite.All`
-  - `GroupMember.ReadWrite.All`
-  - `RoleManagement.ReadWrite.Directory`
-  - `Directory.ReadWrite.All`
-- **Entra ID P2 / Entra ID Governance** licence required for PIM eligible role assignments
-
----
-
-## 🛡️ Security Notes
-
-- Generated passwords are displayed once and exported to a results Excel file — store it immediately in a secure, access-controlled location.
-- Provisioned accounts are configured with `DisablePasswordExpiration` and will require a password change on first login.
-- Use PIM-eligible roles wherever possible to reduce standing privileged access.
-
----
-
-## 🔗 Related Links
-
-- [Microsoft Entra ID Role Assignments](https://learn.microsoft.com/en-us/entra/identity/role-based-access-control/permissions-reference)
-- [Privileged Identity Management (PIM)](https://learn.microsoft.com/en-us/entra/id-governance/privileged-identity-management/pim-how-to-add-role-to-user)
-- [ImportExcel module](https://github.com/dfinke/ImportExcel)
-
-## 🚀 Usage
-
-Review script parameters and run in a test environment first.
+[Back to Microsoft Entra ID](../README.md)

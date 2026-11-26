@@ -34,7 +34,7 @@ Connects to Microsoft Graph and evaluates all enterprise applications against a 
 ## ⚙️ Prerequisites
 
 - PowerShell 5.1 or later
-- `Microsoft.Graph` PowerShell SDK — `Install-Module Microsoft.Graph`
+- Install `Microsoft.Graph.Authentication`, `Microsoft.Graph.Applications`, and `Microsoft.Graph.Identity.DirectoryManagement` before running the assessment.
 - **Required Permissions:**
   - `Application.Read.All`
   - `Directory.Read.All`

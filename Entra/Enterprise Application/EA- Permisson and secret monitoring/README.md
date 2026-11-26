@@ -32,22 +32,23 @@ The following variables **must** be configured in your Azure Automation Account:
 
 | Variable Name | Description |
 |---|---|
-| `TenantName` | Your tenant domain (e.g., `contoso.com`) |
+| `TenantID` | Directory (tenant) ID of the Entra tenant. |
 | `msgraph-clientcred-appid` | App ID of the service principal used for authentication |
 | `msgraph-clientcred-appsecret` | Client secret for the service principal |
-| `TeamsChannelUri` | Incoming webhook URL for the Microsoft Teams channel |
+| `TeamsChannelUri` | Incoming webhook URL for the Microsoft Teams channel. |
+| `TimeZoneId` | Optional timezone identifier. Defaults to `Central Standard Time`. |
 
 ### Required App Permissions (Enterprise App / Service Principal)
 
 | Permission | Type |
 |---|---|
-| `User.Read` | Delegated |
+| `User.Read.All` | Application |
 | `Directory.Read.All` | Application |
 | `Application.Read.All` | Application |
 
 ### Required PowerShell Modules (Automation Account)
 
-- `Microsoft.graph.intune`
+The runbook calls Microsoft Graph over HTTPS with `Invoke-RestMethod`. It reads configuration through Azure Automation variables.
 
 ---
 
@@ -56,26 +57,14 @@ The following variables **must** be configured in your Azure Automation Account:
 1. Create an **Azure Automation Account**
 2. Create a **Runbook** (PowerShell type) and paste the script content
 3. Add all required **variables** to the Automation Account
-4. Install the `Microsoft.graph.intune` module in the Automation Account
-5. Create a **Schedule** and link it to the Runbook
-6. Configure an **Incoming Webhook** connector in your Teams channel and save the URL
+4. Save the webhook URL in the encrypted `TeamsChannelUri` variable and start an on-demand test job.
+5. After verifying the test job and notification, create a schedule and link it to the runbook.
 
 ---
 
 ## 🚀 Usage
 
-This script is not intended to be run manually. Deploy it as a scheduled **Azure Automation Runbook**.
-
-To test manually:
-
-```powershell
-# Set variables locally for testing
-$TenantName = "contoso.com"
-$AppID = "<your-app-id>"
-$AppSecret = "<your-app-secret>"
-$Uri = "<your-teams-webhook-url>"
-.\enterpriseappmonitoringsecret.ps1
-```
+Start the runbook in Azure Automation. The interactive test job and scheduled job both read credentials and configuration from Automation variables.
 
 ---
 

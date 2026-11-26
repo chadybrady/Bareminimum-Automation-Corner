@@ -44,7 +44,6 @@ The following variables **must** be created in your Azure Automation Account:
 
 | Permission | Type |
 |---|---|
-| `User.Read` | Delegated |
 | `Directory.Read.All` | Application |
 | `DeviceManagementServiceConfig.ReadWrite.All` | Application |
 | `DeviceManagementConfiguration.ReadWrite.All` | Application |
@@ -100,15 +99,7 @@ When a connector is expiring, the script posts a Teams Message Card containing:
 - [Azure Automation Runbooks](https://learn.microsoft.com/en-us/azure/automation/automation-runbook-types)
 - [Teams Incoming Webhooks](https://learn.microsoft.com/en-us/microsoftteams/platform/webhooks-and-connectors/how-to/add-incoming-webhook)
 
-## 🚀 Usage
-
-Review script parameters and run in a test environment first.
-```powershell
-.\applemonitoring.ps1
-```
-
 ## 🛡️ Security Notes
 
 - Store Teams webhook URLs and any automation credentials in secure variables or Key Vault.
-- Prefer managed identities or certificate-based auth for unattended runbooks.
 - Restrict edit access to the Automation Account so alert targets and token checks cannot be tampered with.

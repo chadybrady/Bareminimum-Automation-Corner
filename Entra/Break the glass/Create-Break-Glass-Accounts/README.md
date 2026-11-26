@@ -9,7 +9,7 @@
 
 | Item | Description |
 |---|---|
-| [`CreateEntraIDBreakTheGlass.ps1`](./CreateEntraIDBreakTheGlass.ps1) | Creates emergency Break Glass accounts and applies hardened baseline configuration. |
+| [`CreateEntraIDBreakTheGlass.ps1`](./CreateEntraIDBreakTheGlass.ps1) | Creates two emergency accounts, assigns Global Administrator and optionally adds them to an exclusion group. |
 
 ## 📄 Script
 
@@ -20,7 +20,7 @@
 | 1 | Installs and imports the `Microsoft.Entra` module |
 | 2 | Connects to Entra ID with required permissions |
 | 3 | Prompts for the tenant domain |
-| 4 | Generates two cryptographically secure 24-character passwords |
+| 4 | Generates two 24-character passwords using `Get-Random` |
 | 5 | Creates `breaktheglass1@<domain>` and `breaktheglass2@<domain>` |
 | 6 | Assigns the **Global Administrator** role to both accounts |
 | 7 | Optionally creates or uses an existing CA exclusion group |
@@ -92,6 +92,4 @@ PLEASE STORE THESE CREDENTIALS SECURELY!
 
 ## 🛡️ Security Notes
 
-- Use least-privilege permissions and avoid storing credentials in plaintext.
-- Validate results in test/report-only mode before production rollout.
-- Treat exported reports as potentially sensitive tenant data.
+The script displays the passwords in the console and creates the accounts immediately. Use a session without transcription and configure emergency sign-in controls separately. [Microsoft guidance for emergency access accounts](https://learn.microsoft.com/en-us/entra/identity/role-based-access-control/security-emergency-access)

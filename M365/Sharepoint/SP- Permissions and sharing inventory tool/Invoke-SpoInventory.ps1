@@ -159,7 +159,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 Import-Module -Name PnP.PowerShell -MinimumVersion '3.2.0' -Force -ErrorAction Stop
-Import-Module (Join-Path -Path $PSScriptRoot -ChildPath 'SharePointInventoryInventory.psm1') -Force -ErrorAction Stop
+Import-Module (Join-Path -Path $PSScriptRoot -ChildPath 'SharePointInventory.psm1') -Force -ErrorAction Stop
 Import-Module (Join-Path -Path $PSScriptRoot -ChildPath 'SharePointInventoryWorkbook.psm1') -Force -ErrorAction Stop
 [void] (Initialize-InventoryCsomLoadHelper)
 
@@ -738,7 +738,7 @@ try {
 
     $certificateBase64 = [Environment]::GetEnvironmentVariable($CertificateEnvironmentVariable)
     if ([string]::IsNullOrWhiteSpace($certificateBase64)) {
-        throw "Environment variable '$CertificateEnvironmentVariable' is missing or empty. Store the rotated PFX Base64 value there before running the script."
+        throw "Environment variable '$CertificateEnvironmentVariable' is missing or empty. Load the Base64-encoded PFX before running the script."
     }
 
     $certificatePasswordValue = [Environment]::GetEnvironmentVariable($CertificatePasswordEnvironmentVariable)

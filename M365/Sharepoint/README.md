@@ -1,18 +1,19 @@
 # 🌐 SharePoint Online
 
-> Repair and maintain SharePoint Online sites with focused, operator-driven PowerShell tools.
+Inventory SharePoint Online permissions or repair a site welcome page.
 
 ---
 
 ## 📂 Contents
 
-| Script | Description |
+| Tool | Purpose |
 |---|---|
+| [File and permission inventory](SP-%20Permissions%20and%20sharing%20inventory%20tool/README.md) | Inventory files, inheritance and SharePoint role assignments across selected sites. |
 | [`Repair-SharePointWelcomePage.ps1`](./Repair-SharePointWelcomePage.ps1) | Restores, recreates, and assigns a modern SharePoint site home page. |
 
 ---
 
-## ✨ Features
+## Repair a welcome page
 
 `Repair-SharePointWelcomePage.ps1`:
 
@@ -27,13 +28,13 @@
 
 ## ⚙️ Prerequisites
 
-- PowerShell 7+
+- PowerShell 7.4 or later
 - [`PnP.PowerShell`](https://pnp.github.io/powershell/)
 - A Microsoft Entra app registration client ID supported by PnP interactive authentication
 - SharePoint permissions sufficient to:
   - Read and create site pages
   - Read and restore recycle-bin items
-  - update the site home page
+  - Update the site home page
 
 Install the module if needed:
 
@@ -49,16 +50,17 @@ Install-Module PnP.PowerShell -Scope CurrentUser
 .\Repair-SharePointWelcomePage.ps1 `
     -SiteUrl "https://contoso.sharepoint.com/sites/Operations" `
     -ClientId "00000000-0000-0000-0000-000000000000" `
-    -HomePageName "Home.aspx"
+    -HomePageName "Home.aspx" -WhatIf
 ```
 
 | Parameter | Description |
 |---|---|
 | `SiteUrl` | Full URL of the SharePoint site to repair. |
 | `ClientId` | Application ID used by `Connect-PnPOnline`. |
-| `HomePageName` | Page filename, such as `Home.aspx`. |
+| `HomePageName` | Page filename. Defaults to `Home.aspx`. |
+| `Force` | Skips the final interactive confirmation. `-WhatIf` and `-Confirm` remain available. |
 
-If interactive authentication fails, the script prints an equivalent `-DeviceLogin` command for troubleshooting.
+After reviewing the planned action, run without `-WhatIf` to repair the page. If interactive authentication fails, the script prints an equivalent `-DeviceLogin` command for troubleshooting.
 
 ---
 

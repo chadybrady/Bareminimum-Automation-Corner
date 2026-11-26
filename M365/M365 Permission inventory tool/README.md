@@ -50,13 +50,11 @@ The script supports two authentication modes, selected interactively at startup.
 
 ### Option A — Delegated (interactive browser login)
 
-Standard interactive login. Suitable for all sections **except SharePoint/OneDrive**, which require the signed-in account to have an explicit **SharePoint Administrator** role in addition to Global Admin.
-
-> ⚠️ Even Global Admins may receive a **403 error** on `/beta/sites/getAllSites` when using delegated auth without the SharePoint Admin role explicitly assigned.
+Use interactive login for Graph sections that support delegated access. For tenant-wide SharePoint and OneDrive site discovery, use app-only authentication. The `getAllSites` endpoint accepts application permissions. [Microsoft Graph site discovery](https://learn.microsoft.com/en-us/graph/api/site-getallsites?view=graph-rest-beta)
 
 ### Option B — App-only (client credentials) — **Required for SharePoint/OneDrive**
 
-Uses an Entra App Registration with application permissions. This bypasses the SharePoint delegated-auth restriction and is the recommended mode when SharePoint or OneDrive sections are enabled.
+Uses an Entra app registration with application permissions for Microsoft Graph. The Exchange sections connect separately through Exchange Online PowerShell.
 
 #### One-time setup (per tenant)
 
@@ -73,13 +71,12 @@ Uses an Entra App Registration with application permissions. This bypasses the S
 | `Directory.Read.All` | Directory roles, users, groups, service principals |
 | `RoleManagement.Read.Directory` | Directory role assignments + PIM |
 | `Application.Read.All` | Enterprise app role assignments, OAuth2 grants |
-| `TeamMember.Read.All` | Teams memberships |
-| `Sites.Read.All` | SharePoint and OneDrive site permissions |
-| `Mail.Read` | Exchange (Graph-based lookups) |
+| `Team.ReadBasic.All`, `TeamMember.Read.All` | Teams discovery and membership |
+| `Sites.FullControl.All` | SharePoint and OneDrive when collecting site permission resources. This app role grants tenant-wide write access, although the collector sends read requests. [Microsoft Graph site permissions](https://learn.microsoft.com/en-us/graph/api/site-list-permissions?view=graph-rest-1.0) |
 | `Policy.Read.All` | Conditional Access policies *(only if section 8 selected)* |
 | `RoleEligibilitySchedule.Read.Directory` | PIM eligible assignments *(only if section 9 selected)* |
 
-> The script will print a reminder of which permissions are needed based on your selected sections when you choose app-only mode.
+Grant application permissions for the sections you run. Omit the SharePoint and OneDrive sections if the required site permissions exceed the intended access. For file-level permissions on configured SharePoint sites, see the [SharePoint file and permissions inventory](../Sharepoint/SP-%20Permissions%20and%20sharing%20inventory%20tool/README.md).
 
 ---
 

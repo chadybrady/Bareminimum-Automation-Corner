@@ -33,7 +33,7 @@ Queries Intune via Microsoft Graph Beta for Android devices belonging to specifi
 
 ```powershell
 Install-Module Microsoft.Graph.Beta -Force
-Connect-MgBetaGraph -Scopes "DeviceManagementManagedDevices.PrivilegedOperations.All", "Group.Read.All", "GroupMember.Read.All", "Device.Read.All"
+Connect-MgGraph -Scopes "DeviceManagementManagedDevices.PrivilegedOperations.All", "Group.Read.All", "GroupMember.Read.All", "Device.Read.All"
 ```
 
 ---
@@ -52,7 +52,7 @@ $groupConfigs = @(
 
 **To find a group ID:**
 ```powershell
-Get-MgGroup -Filter "displayName eq 'Your Group Name'" | Select-Object Id, DisplayName
+Get-MgBetaGroup -Filter "displayName eq 'Your Group Name'" | Select-Object Id, DisplayName
 ```
 
 ---
@@ -82,7 +82,7 @@ Total:       49
 ## ⚠️ Notes
 
 - Only **Android** devices are processed; devices with other OS types are skipped.
-- Devices without a serial number cannot be renamed and will be counted as skipped.
+- Devices without a serial number are skipped.
 - Renaming is performed via the Intune Graph Beta API and may take a few minutes to reflect in the portal.
 
 ---
@@ -94,6 +94,4 @@ Total:       49
 
 ## 🛡️ Security Notes
 
-- Use least-privilege permissions and avoid storing credentials in plaintext.
-- Validate results in test/report-only mode before production rollout.
-- Treat exported reports as potentially sensitive tenant data.
+The script requests renames for the configured groups. Check the group IDs and start with a small device group.

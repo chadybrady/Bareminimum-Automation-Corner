@@ -1,3 +1,5 @@
+#Requires -Version 7.0
+
 <#
 .SYNOPSIS
     Exports Microsoft Entra Conditional Access documentation.
@@ -87,11 +89,13 @@ function ConvertTo-MarkdownJson {
 
 function Get-ReferencedGroupIds {
     [CmdletBinding()]
-    param([Parameter(Mandatory)] $Policies)
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Policies)
 
     $ids = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($policy in $Policies) {
-        $users = $policy.conditions.users
+        $conditions = $policy.conditions | Select-Object -Property users
+        if ($null -eq $conditions -or $null -eq $conditions.users) { continue }
+        $users = $conditions.users | Select-Object -Property includeGroups, excludeGroups
         foreach ($id in @($users.includeGroups) + @($users.excludeGroups)) {
             if ($id) { [void]$ids.Add([string]$id) }
         }
@@ -101,7 +105,7 @@ function Get-ReferencedGroupIds {
 
 try {
     if (-not (Get-Module -ListAvailable -Name Microsoft.Graph.Authentication)) {
-        throw "The Microsoft.Graph.Authentication module is required. Install it with: Install-Module Microsoft.Graph -Scope CurrentUser"
+        throw "The Microsoft.Graph.Authentication module is required. Install it with: Install-Module Microsoft.Graph.Authentication -Scope CurrentUser"
     }
 
     Import-Module Microsoft.Graph.Authentication
@@ -111,13 +115,14 @@ try {
 
     New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null
     $timestamp = Get-Date -Format 'o'
-    $policies = Get-GraphCollection -Uri 'https://graph.microsoft.com/beta/identity/conditionalAccess/policies'
+    $policies = @(Get-GraphCollection -Uri 'https://graph.microsoft.com/beta/identity/conditionalAccess/policies' |
+        Select-Object -Property id, displayName, state, createdDateTime, modifiedDateTime, conditions, grantControls, sessionControls)
     Write-Verbose "[$($MyInvocation.MyCommand)] Found $($policies.Count) Conditional Access policies."
     $authenticationMethods = Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/beta/policies/authenticationMethodsPolicy' -OutputType PSObject
 
     $groups = [System.Collections.Generic.List[object]]::new()
     if ($IncludeAllGroups) {
-        $groups = Get-GraphCollection -Uri 'https://graph.microsoft.com/v1.0/groups?$select=id,displayName,description,mailEnabled,securityEnabled,groupTypes,membershipRule,membershipRuleProcessingState,visibility,createdDateTime'
+        $groups = @(Get-GraphCollection -Uri 'https://graph.microsoft.com/v1.0/groups?$select=id,displayName,description,mailEnabled,securityEnabled,groupTypes,membershipRule,membershipRuleProcessingState,visibility,createdDateTime')
     }
     else {
         foreach ($id in Get-ReferencedGroupIds -Policies $policies) {
@@ -143,7 +148,7 @@ try {
             SessionControls  = ConvertTo-CompactJson $policy.sessionControls
         }
     }
-    $groupRows = foreach ($group in $groups) {
+    $groupRows = foreach ($group in $groups | Select-Object -Property id, displayName, description, securityEnabled, mailEnabled, groupTypes, membershipRule, membershipRuleProcessingState, visibility, createdDateTime) {
         [PSCustomObject]@{
             Id                            = $group.id
             DisplayName                   = $group.displayName
@@ -163,7 +168,8 @@ try {
     if ($IncludeGroupMembers) {
         $memberRows = foreach ($group in $groups) {
             if ($group.displayName -eq '[Unresolved group]') { continue }
-            foreach ($member in Get-GraphCollection -Uri "https://graph.microsoft.com/v1.0/groups/$($group.id)/members?`$select=id,displayName,userPrincipalName") {
+            $members = Get-GraphCollection -Uri "https://graph.microsoft.com/v1.0/groups/$($group.id)/members?`$select=id,displayName,userPrincipalName"
+            foreach ($member in $members | Select-Object -Property id, displayName, userPrincipalName, '@odata.type') {
                 [PSCustomObject]@{ GroupId = $group.id; GroupName = $group.displayName; MemberId = $member.id; MemberName = $member.displayName; UserPrincipalName = $member.userPrincipalName; ObjectType = $member.'@odata.type' }
             }
         }

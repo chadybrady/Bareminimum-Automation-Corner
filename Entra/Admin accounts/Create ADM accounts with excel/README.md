@@ -24,7 +24,7 @@
 | 1 | 4 | `-GenerateTemplate` switch creates a blank `.xlsx` template and exits |
 | 2 | 5 | Imports Excel rows and validates required columns (`FirstName`, `LastName`) |
 | 2 | 6 | Skips rows with empty `FirstName` or `LastName` with a warning |
-| 3 | 7 | Builds UPN: `adm-<first3><last3>-<3digits>@domain` — re-rolls on collision |
+| 3 | 7 | Builds UPN: `cadm-<first3><last3>-<3digits>@domain` — re-rolls on collision |
 | 3 | 8 | Generates a 24-character cryptographically secure password |
 | 3 | 9 | Creates the user via Microsoft Graph (idempotent — skips if UPN already exists) |
 | 3 | 10 | Adds the user to each group listed in the `Groups` column |
@@ -55,8 +55,11 @@
 | `Microsoft.Graph.Authentication` | `Connect-MgGraph` |
 | `Microsoft.Graph.Users` | Create and query users |
 | `Microsoft.Graph.Groups` | Query groups and add members |
-| `Microsoft.Graph.Identity.Governance` | Permanent and PIM eligible role assignments |
+| `Microsoft.Graph.Identity.Governance` | PIM eligible assignments |
+| `Microsoft.Graph.Identity.DirectoryManagement` | Directory role lookup and role assignments |
 | `ImportExcel` | Read input file and write results file |
+
+The script uses version `2.30.0` for all Microsoft Graph submodules. Start a fresh PowerShell session if another Graph SDK version is already loaded.
 
 - **Required Graph scopes** (prompted at sign-in):
   - `User.ReadWrite.All`
@@ -64,6 +67,8 @@
   - `GroupMember.ReadWrite.All`
   - `RoleManagement.ReadWrite.Directory`
   - `Directory.ReadWrite.All`
+  - `PrivilegedEligibilitySchedule.ReadWrite.AzureADGroup`
+  - `PrivilegedAccess.ReadWrite.AzureADGroup`
 
 - **Entra ID P2 / Entra ID Governance** licence required for PIM eligible role assignments.
 
@@ -83,7 +88,7 @@
 # With parameters
 .\Create-AdminUsers.ps1 -ExcelPath .\AdminUsers-Template.xlsx -GlobalDomain contoso.com
 
-# Interactive (prompts for path and domain)
+# Interactive mode menu
 .\Create-AdminUsers.ps1
 ```
 
@@ -96,15 +101,16 @@
 | `FirstName` | ✅ | Text | Used to build the UPN prefix |
 | `LastName` | ✅ | Text | Used to build the UPN prefix |
 | `Domain` | — | e.g. `contoso.com` | Overrides `-GlobalDomain` for this row only |
-| `DisplayName` | — | Text | Auto-built as `ADM - FirstName LastName` if blank |
+| `DisplayName` | — | Text | Auto-built as `CADM - FirstName LastName` if blank |
 | `Department` | — | Text | Set on the user object |
 | `JobTitle` | — | Text | Set on the user object |
 | `Manager` | — | UPN, display name, or object ID | Resolved and assigned to the user |
-| `Groups` | — | Semicolon-separated names or GUIDs | e.g. `SG-Admins;AZ-CA-Exclude` |
+| `Groups` | — | Semicolon-separated group object IDs | Adds permanent group memberships |
+| `EligibleGroups` | — | Semicolon-separated group object IDs | Schedules PIM-eligible membership for supported groups |
 | `PermanentRoles` | — | Semicolon-separated role display names | e.g. `Exchange Administrator` |
 | `EligibleRoles` | — | Semicolon-separated role display names | Created as PIM eligible (no expiry) |
 
-> **Multiple values** in `Groups`, `PermanentRoles`, and `EligibleRoles` must be separated with a semicolon (`;`).
+> **Multiple values** in `Groups`, `EligibleGroups`, `PermanentRoles`, and `EligibleRoles` must be separated with a semicolon (`;`).
 
 ---
 

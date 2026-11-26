@@ -138,7 +138,8 @@ if ($UseAppOnlyAuth) {
   Write-Host "  App-only requires an Entra App Registration with Application permissions"  -ForegroundColor DarkGray
   Write-Host "  (not Delegated) and admin consent granted for:"                            -ForegroundColor DarkGray
   Write-Host "    Directory.Read.All, RoleManagement.Read.Directory"                       -ForegroundColor DarkGray
-  Write-Host "    Application.Read.All, TeamMember.Read.All, Sites.Manage.All, Mail.Read"    -ForegroundColor DarkGray
+  Write-Host "    Application.Read.All, Team.ReadBasic.All, TeamMember.Read.All"    -ForegroundColor DarkGray
+  if ($needsSharePoint) { Write-Host "    Sites.FullControl.All                     (SharePoint or OneDrive permissions selected)" -ForegroundColor DarkGray }
   if ($IncludeCondAccess)  { Write-Host "    Policy.Read.All                          (Conditional Access selected)" -ForegroundColor DarkGray }
   if ($IncludePIMEligible) { Write-Host "    RoleEligibilitySchedule.Read.Directory   (PIM selected)"               -ForegroundColor DarkGray }
   Write-Host ""
@@ -1067,7 +1068,7 @@ if ($IncludeSharePointSites -or $IncludeOneDriveSites) {
     try { $statusCode = $_.Exception.Response.StatusCode.value__ } catch {}
     if ($statusCode -eq 403) {
       Write-Warning ("SharePoint: access denied to /beta/sites/getAllSites (HTTP 403). " +
-        "The signed-in user must have the SharePoint Administrator or Global Administrator role. " +
+        "Use app-only authentication and verify the required Microsoft Graph application permissions. " +
         "Skipping SharePoint section.")
       $sites = @()
     } else {

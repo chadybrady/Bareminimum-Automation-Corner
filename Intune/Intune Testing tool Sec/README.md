@@ -29,23 +29,26 @@ Connects to Microsoft Graph and evaluates the current Intune configuration acros
 ## ⚙️ Prerequisites
 
 - PowerShell 5.1 or later
-- `Microsoft.Graph` PowerShell SDK — `Install-Module Microsoft.Graph`
+- Install `Microsoft.Graph.Authentication`, `Microsoft.Graph.DeviceManagement`, and `Microsoft.Graph.DeviceManagement.Enrollment` before running the script.
 - **Required Permissions:**
   - `DeviceManagementConfiguration.Read.All`
   - `DeviceManagementManagedDevices.Read.All`
   - `DeviceManagementApps.Read.All`
   - `DeviceManagementRBAC.Read.All`
-  - `Directory.Read.All`
+  - `DeviceManagementServiceConfig.Read.All`
+  - `Policy.Read.All`
 
 ---
 
 ## 🚀 Usage
 
 ```powershell
-.\Test-IntuneConfiguration.ps1
+./Test-IntuneConfiguration.ps1
 ```
 
 ---
+
+The script writes `IntuneConfigReport_<timestamp>.html` to the current directory. Pass `-OutputPath` to use a different existing directory and `-TenantId` to select a tenant explicitly.
 
 ## 🛡️ Notes
 

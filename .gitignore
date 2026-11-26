@@ -1,9 +1,24 @@
+# macOS metadata
+.DS_Store
+
+# Local exports, input data and credential bundles
 *.log
 *.csv
 *.xlsx
 *.pdf
 *.zip
-*.DS_Store
-M365/M365 Permission inventory tool/.DS_Store
-M365/M365 Permission inventory tool/.DS_Store
-M365/.DS_Store
+*.pfx
+*.p12
+
+# Generated report directories and files
+/Entra/Conditional access/CA- Export for documentation/Entra-CA-Export-*/
+/M365/Sharepoint/SP- Permissions and sharing inventory tool/reports/
+**/AzureConfigDrift/Baselines/
+**/AzureConfigDrift/Run-*/
+M365-Permissions-Inventory/
+EnterpriseAppReport_*.html
+IntuneConfigReport_*.html
+
+# Public input templates
+!/Entra/Entra ID- Create Users/UserImportTemplate.example.csv
+!/M365/Sharepoint/SP- Permissions and sharing inventory tool/sites.example.csv
