@@ -42,6 +42,11 @@ $script:RequiredModules = @(
     'ImportExcel'
 )
 
+# All Microsoft.Graph submodules must use the same SDK version. Importing a
+# newer Authentication module alongside older workload modules causes a .NET
+# assembly collision that cannot be recovered from in the current session.
+$script:GraphModuleVersion = [version]'2.30.0'
+
 $script:RequiredScopes = @(
     'User.ReadWrite.All'
     'Group.ReadWrite.All'
@@ -151,11 +156,33 @@ function Show-Banner {
 
 function Assert-RequiredModules {
     foreach ($mod in $script:RequiredModules) {
-        if (-not (Get-Module -Name $mod -ListAvailable)) {
-            Write-Step "Installing module: $mod"
-            Install-Module -Name $mod -Force -Scope CurrentUser -Repository PSGallery
+        $isGraphModule = $mod -like 'Microsoft.Graph.*'
+        $installed = if ($isGraphModule) {
+            Get-Module -Name $mod -ListAvailable | Where-Object { $_.Version -eq $script:GraphModuleVersion }
         }
-        Import-Module -Name $mod -ErrorAction Stop
+        else {
+            Get-Module -Name $mod -ListAvailable
+        }
+
+        if (-not $installed) {
+            $versionLabel = if ($isGraphModule) { " $script:GraphModuleVersion" } else { '' }
+            Write-Step "Installing module: $mod$versionLabel"
+            $installParams = @{
+                Name       = $mod
+                Force      = $true
+                Scope      = 'CurrentUser'
+                Repository = 'PSGallery'
+            }
+            if ($isGraphModule) { $installParams.RequiredVersion = $script:GraphModuleVersion }
+            Install-Module @installParams -ErrorAction Stop
+        }
+
+        if ($isGraphModule) {
+            Import-Module -Name $mod -RequiredVersion $script:GraphModuleVersion -ErrorAction Stop
+        }
+        else {
+            Import-Module -Name $mod -ErrorAction Stop
+        }
     }
 }
 
@@ -477,8 +504,13 @@ if (-not $GenerateTemplate) {
     Write-Step "Connecting to Microsoft Graph"
     Write-Info "Required scopes: $($script:RequiredScopes -join ', ')"
     try {
-        Connect-MgGraph -Scopes $script:RequiredScopes -ErrorAction Stop
-        Write-Ok "Connected to Microsoft Graph"
+        # Graph securely caches tokens across PowerShell sessions. Sign out first so
+        # every run presents a new interactive sign-in instead of silently reusing
+        # the previously selected customer tenant.
+        Disconnect-MgGraph -ErrorAction SilentlyContinue
+        Connect-MgGraph -Scopes $script:RequiredScopes -ContextScope Process -ErrorAction Stop
+        $graphContext = Get-MgContext
+        Write-Ok "Connected as $($graphContext.Account) to tenant $($graphContext.TenantId)"
     } catch {
         Write-Fail "Graph connection failed: $_"
         exit 1
