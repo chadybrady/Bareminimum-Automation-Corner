@@ -310,7 +310,7 @@ Keep `SetBaseline` out of scheduled checks. Assign the appropriate Graph read ap
 | Limitation | Detail |
 |---|---|
 | **PIM eligibility requires Entra ID P2** | Eligible assignment collection under `EntraDirectoryRoles` requires an Entra ID P2 (or equivalent) licence. If eligible assignments cannot be collected, the endpoint is marked incomplete. |
-| **Audit log lookback is 30 days** | The script queries a 30-day window. Tenant retention can shorten the available history. |
+| **Audit log lookback is 30 days** | Microsoft Graph audit logs retain data for a maximum of 30 days, and tenant retention can shorten the available history. `ModifiedBy` cannot be populated for changes older than this window. |
 | **`ModifiedBy` is best-effort** | Audit log matching is performed by resource ID; the newest matching event wins. If a resource was modified multiple times or by automated processes, the result may not reflect the most operationally relevant actor. |
 | **No individual resource enumeration** | The M365 and Exchange collectors intentionally don't enumerate individual SharePoint sites, OneDrive accounts, Microsoft 365 Groups, Teams, channels, mailboxes, recipients, message content, mailbox permissions, or mailbox-level settings. This keeps snapshots focused on the policies governing all of them. |
 | **SharePoint / OneDrive Graph coverage** | The tenant settings endpoint doesn't expose all classic SharePoint administration properties, per-site settings, sharing links, item-level permissions, quotas, retention, or lock state. Use SharePoint Online Management Shell or PnP.PowerShell for those surfaces. |

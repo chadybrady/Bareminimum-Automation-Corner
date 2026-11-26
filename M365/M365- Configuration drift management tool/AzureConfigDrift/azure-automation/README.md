@@ -47,7 +47,7 @@ $schedule = @{
 ./azure-automation/Register-DriftCheckSchedule.ps1 @schedule
 ```
 
-The [schedule helper](Register-DriftCheckSchedule.ps1) links `CheckDrift` and enables Blob upload for every scheduled run. Repeat with the same parameters to verify the existing link. Approve new baseline versions separately. For a baseline change or rollback, detach the existing link, then register a new schedule name with the intended immutable version. Wait for an active job to finish before detaching its schedule. Use `Unregister-AzAutomationScheduledRunbook` or the Azure portal to detach the link. [Manage Azure Automation schedules](https://learn.microsoft.com/en-us/azure/automation/shared-resources/schedules)
+The [schedule helper](Register-DriftCheckSchedule.ps1) links only `CheckDrift` and enables Blob upload for every scheduled run. Repeat with the same parameters to verify the existing link. Approve new baseline versions separately. For a baseline change or rollback, detach the existing link, then register a new schedule name with the intended immutable version. Wait for an active job to finish before detaching its schedule. Use `Unregister-AzAutomationScheduledRunbook` or the Azure portal to detach the link. [Manage Azure Automation schedules](https://learn.microsoft.com/en-us/azure/automation/shared-resources/schedules)
 
 ## Enable monitoring
 
